@@ -47,20 +47,11 @@ jobs:
           ./tools/optimize-wasm.sh target/wasm32v1-none/release
 
       - uses: taiki-e/install-action@v2
-
         with:
-          tool: cargo-scout-audit@0.3.16
           tool: cargo-audit@0.21.0
 
       - name: Install Scout system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
-
-      # #1243: scan the Rust dependency graph for crates with known
-      # advisories. Installed by the same taiki-e/install-action step as
-      # cargo-scout-audit above, so no cargo install (and its compile time)
-      # is needed.
-      - name: Install cargo-audit
-        run: cargo audit --version
 
       - name: Audit Rust dependencies (cargo-audit)
         run: |

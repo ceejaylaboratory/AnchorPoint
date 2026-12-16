@@ -82,6 +82,9 @@ CODEBASE_INDEX.md
 # Debug scripts
 backend/src/services/batch-payment.debug.ts
 backend/src/services/batch-payment.examples.ts
+backend/src/services/*.example.ts
+backend/demo-e2e.js
+src/bridge/errors*.txt
 
 # Demo app dependencies
 demo/node_modules/
