@@ -7,8 +7,9 @@ pub mod storage_keys;
 #[cfg(test)]
 mod tests;
 
-use soroban_sdk::{contracterror, contractimpl, token, Address, Env};
+use soroban_sdk::{contracterror, contractimpl, symbol_short, token, Address, Env};
 
+use crate::admin;
 use crate::storage_keys::{ClaimableBalance, DataKey};
 
 /// Explicit error codes replacing generic panics across AnchorPoint contracts.
@@ -46,6 +47,8 @@ pub enum Error {
     BalanceExpired = 12,
     /// The claimable balance has not yet expired and cannot be clawed back.
     BalanceNotExpired = 13,
+    /// Arithmetic overflow or underflow occurred.
+    ArithmeticOverflow = 14,
 }
 
 #[soroban_sdk::contract]
@@ -66,6 +69,7 @@ impl AnchorPointContract {
         amount: i128,
         timelock_ledgers: u32,
     ) -> Result<u64, Error> {
+        Self::require_not_paused(&env)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -79,16 +83,22 @@ impl AnchorPointContract {
             .instance()
             .get(&DataKey::BalanceCounter)
             .unwrap_or(0);
-        counter += 1;
+        counter = counter.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
         env.storage()
             .instance()
             .set(&DataKey::BalanceCounter, &counter);
+
+        let expiration_ledger = env
+            .ledger()
+            .sequence()
+            .checked_add(timelock_ledgers)
+            .ok_or(Error::ArithmeticOverflow)?;
 
         let balance = ClaimableBalance {
             claimant,
             creator,
             amount,
-            expiration_ledger: env.ledger().sequence() + timelock_ledgers,
+            expiration_ledger,
         };
         env.storage()
             .persistent()
@@ -105,6 +115,7 @@ impl AnchorPointContract {
         balance_id: u64,
         caller: Address,
     ) -> Result<(), Error> {
+        Self::require_not_paused(&env)?;
         caller.require_auth();
 
         let key = DataKey::ClaimableBalance(balance_id);
@@ -137,6 +148,7 @@ impl AnchorPointContract {
         balance_id: u64,
         caller: Address,
     ) -> Result<(), Error> {
+        Self::require_not_paused(&env)?;
         caller.require_auth();
 
         let key = DataKey::ClaimableBalance(balance_id);
@@ -158,6 +170,53 @@ impl AnchorPointContract {
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&env.current_contract_address(), &balance.creator, &balance.amount);
 
+        Ok(())
+    }
+
+    /// Pause all value-transfer and state-mutation entry points.
+    ///
+    /// Admin-only. Emits a `paused` event for off-chain monitoring.
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        admin::require_admin(&env, &admin)?;
+
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish((symbol_short!("paused"),), admin);
+
+        Ok(())
+    }
+
+    /// Resume normal operation after a pause.
+    ///
+    /// Admin-only. Emits an `unpaused` event for off-chain monitoring.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        admin.require_auth();
+        admin::require_admin(&env, &admin)?;
+
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events().publish((symbol_short!("unpaused"),), admin);
+
+        Ok(())
+    }
+
+    /// Returns whether the contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Internal guard used by every sensitive entry point.
+    fn require_not_paused(env: &Env) -> Result<(), Error> {
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false);
+        if paused {
+            return Err(Error::ContractPaused);
+        }
         Ok(())
     }
 }

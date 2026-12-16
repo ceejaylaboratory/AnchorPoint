@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, RotateCcw, Upload, X } from 'lucide-react';
 import { PATTERNS } from '../lib/validation';
 import { useTranslation } from '../i18n/config';
 
@@ -162,12 +162,69 @@ export const clearKycDraft = (): void => {
   }
 };
 
+/** Backend upload rules mirrored on the client so invalid files are blocked early. */
+export const KYC_UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
+export const KYC_UPLOAD_ACCEPTED_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'application/pdf',
+] as const;
+
+export type KycUploadStatus = 'idle' | 'uploading' | 'success' | 'error' | 'cancelled';
+
+export interface KycUploadState {
+  status: KycUploadStatus;
+  progress: number;
+  fileName?: string;
+  error?: string;
+}
+
+export interface KycUploadContext {
+  file: File;
+  onProgress: (percent: number) => void;
+  signal: AbortSignal;
+}
+
+export interface KycUploadResult {
+  /** Optional server-side identifier for the uploaded document. */
+  documentId?: string;
+}
+
 interface KycFormProps {
   /** Receives the parsed, valid payload for the SEP-12 PUT /customer call. */
   onSubmit?: (values: KycFormValues) => void | Promise<void>;
   /** Prefill for resubmission after a rejection. */
   defaultValues?: Partial<KycFormValues>;
+  /**
+   * Uploads a validated identity document. Receives an abort signal so the
+   * upload can be cancelled without discarding the rest of the form.
+   */
+  onUpload?: (ctx: KycUploadContext) => Promise<KycUploadResult | void>;
+  /** Called whenever the upload status changes (progress, success, error, cancel). */
+  onUploadStatusChange?: (state: KycUploadState) => void;
 }
+
+/** Returns a human-readable reason when a file violates backend upload rules. */
+export const validateKycFile = (
+  file: File,
+  t: TranslateFn,
+): string | null => {
+  const accepted = KYC_UPLOAD_ACCEPTED_TYPES as readonly string[];
+  if (!accepted.includes(file.type)) {
+    return t('kyc.upload.errors.type', {
+      types: KYC_UPLOAD_ACCEPTED_TYPES.map((type) => type.split('/')[1]).join(', '),
+    });
+  }
+  if (file.size > KYC_UPLOAD_MAX_BYTES) {
+    return t('kyc.upload.errors.size', {
+      max: Math.round(KYC_UPLOAD_MAX_BYTES / (1024 * 1024)),
+    });
+  }
+  if (file.size === 0) {
+    return t('kyc.upload.errors.empty');
+  }
+  return null;
+};
 
 /** Inline, screen-reader-announced error rendered beneath its field. */
 const FieldError = ({ id, message }: { id: string; message?: string }) =>
@@ -182,11 +239,40 @@ const FieldError = ({ id, message }: { id: string; message?: string }) =>
  * SEP-12 customer creation form with real-time validation feedback
  * and encrypted draft persistence across tab reloads.
  */
-export const KycForm = ({ onSubmit, defaultValues }: KycFormProps) => {
+export const KycForm = ({
+  onSubmit,
+  defaultValues,
+  onUpload,
+  onUploadStatusChange,
+}: KycFormProps) => {
   const { t } = useTranslation();
   const kycSchema = buildKycSchema(t);
 
   const [savedDraft, setSavedDraft] = useState<Partial<KycFormValues> | null>(null);
+  const [uploadState, setUploadState] = useState<KycUploadState>({
+    status: 'idle',
+    progress: 0,
+  });
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFileRef = useRef<File | null>(null);
+
+  const updateUploadState = useCallback(
+    (next: KycUploadState) => {
+      setUploadState(next);
+      onUploadStatusChange?.(next);
+    },
+    [onUploadStatusChange],
+  );
+
+  // Abort any in-flight upload when the form unmounts.
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const {
     register,
@@ -249,6 +335,97 @@ export const KycForm = ({ onSubmit, defaultValues }: KycFormProps) => {
     await onSubmit?.(values);
     reset();
   });
+
+  const startUpload = useCallback(
+    async (file: File) => {
+      if (!onUpload) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      lastFileRef.current = file;
+      setSelectedFile(file);
+      setFileError(null);
+      updateUploadState({ status: 'uploading', progress: 0, fileName: file.name });
+
+      try {
+        await onUpload({
+          file,
+          signal: controller.signal,
+          onProgress: (percent) => {
+            if (controller.signal.aborted) return;
+            const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+            updateUploadState({
+              status: 'uploading',
+              progress: clamped,
+              fileName: file.name,
+            });
+          },
+        });
+        if (controller.signal.aborted) return;
+        updateUploadState({ status: 'success', progress: 100, fileName: file.name });
+      } catch (err) {
+        if (controller.signal.aborted) {
+          updateUploadState({
+            status: 'cancelled',
+            progress: 0,
+            fileName: file.name,
+          });
+          return;
+        }
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : t('kyc.upload.errors.network');
+        updateUploadState({
+          status: 'error',
+          progress: 0,
+          fileName: file.name,
+          error: message,
+        });
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+      }
+    },
+    [onUpload, t, updateUploadState],
+  );
+
+  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0] ?? null;
+    if (!file) return;
+    const validationError = validateKycFile(file, t);
+    if (validationError) {
+      setFileError(validationError);
+      setSelectedFile(null);
+      lastFileRef.current = null;
+      updateUploadState({ status: 'idle', progress: 0 });
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    void startUpload(file);
+  };
+
+  const handleRetryUpload = () => {
+    const file = lastFileRef.current;
+    if (!file) return;
+    void startUpload(file);
+  };
+
+  const handleCancelUpload = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  };
+
+  const handleClearFile = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    lastFileRef.current = null;
+    setSelectedFile(null);
+    setFileError(null);
+    updateUploadState({ status: 'idle', progress: 0 });
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
 
   const handleResumeDraft = () => {
     if (savedDraft) {
@@ -418,6 +595,131 @@ export const KycForm = ({ onSubmit, defaultValues }: KycFormProps) => {
           <FieldError id="idNumber-error" message={errors.idNumber?.message} />
         </div>
       </div>
+
+      {onUpload && (
+        <div className="space-y-3 rounded-xl border border-slate-700/70 bg-slate-900/40 p-4">
+          <div>
+            <label
+              htmlFor="kyc-document-upload"
+              className="mb-1.5 block text-sm font-medium text-slate-300"
+            >
+              {t('kyc.upload.label')}
+            </label>
+            <p className="mb-2 text-xs text-slate-500">
+              {t('kyc.upload.hint', {
+                max: Math.round(KYC_UPLOAD_MAX_BYTES / (1024 * 1024)),
+              })}
+            </p>
+            <input
+              ref={fileInputRef}
+              id="kyc-document-upload"
+              type="file"
+              accept={KYC_UPLOAD_ACCEPTED_TYPES.join(',')}
+              onChange={handleFileChange}
+              disabled={uploadState.status === 'uploading'}
+              aria-invalid={fileError ? (true as const) : (false as const)}
+              aria-describedby={fileError ? 'kyc-upload-error' : undefined}
+              className="block w-full cursor-pointer rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-sm text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-primary file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-primary-foreground hover:file:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
+            />
+          </div>
+
+          {fileError && (
+            <p
+              id="kyc-upload-error"
+              role="alert"
+              className="flex items-start gap-1.5 text-xs text-rose-400"
+            >
+              <AlertCircle size={13} className="mt-px shrink-0" aria-hidden="true" />
+              {fileError}
+            </p>
+          )}
+
+          {selectedFile && uploadState.status !== 'idle' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
+                <span className="truncate font-medium">{selectedFile.name}</span>
+                <span className="shrink-0 text-slate-400">
+                  {uploadState.status === 'uploading' && `${uploadState.progress}%`}
+                  {uploadState.status === 'success' && t('kyc.upload.status.success')}
+                  {uploadState.status === 'error' && t('kyc.upload.status.error')}
+                  {uploadState.status === 'cancelled' && t('kyc.upload.status.cancelled')}
+                </span>
+              </div>
+
+              {uploadState.status === 'uploading' && (
+                <div
+                  role="progressbar"
+                  aria-label={t('kyc.upload.progressLabel')}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={uploadState.progress}
+                  className="h-2 w-full overflow-hidden rounded-full bg-slate-800"
+                >
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-200"
+                    style={{ width: `${uploadState.progress}%` }}
+                  />
+                </div>
+              )}
+
+              {uploadState.status === 'error' && (
+                <p role="alert" className="flex items-start gap-1.5 text-xs text-rose-400">
+                  <AlertCircle size={13} className="mt-px shrink-0" aria-hidden="true" />
+                  {uploadState.error ?? t('kyc.upload.errors.network')}
+                </p>
+              )}
+
+              {uploadState.status === 'success' && (
+                <p role="status" className="flex items-center gap-1.5 text-xs text-emerald-300">
+                  <CheckCircle2 size={13} aria-hidden="true" />
+                  {t('kyc.upload.status.success')}
+                </p>
+              )}
+
+              {uploadState.status === 'cancelled' && (
+                <p role="status" className="text-xs text-slate-400">
+                  {t('kyc.upload.status.cancelled')}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {uploadState.status === 'uploading' && (
+                  <button
+                    type="button"
+                    onClick={handleCancelUpload}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 transition-all"
+                  >
+                    <X size={13} aria-hidden="true" />
+                    {t('kyc.upload.cancel')}
+                  </button>
+                )}
+
+                {(uploadState.status === 'error' || uploadState.status === 'cancelled') && (
+                  <button
+                    type="button"
+                    onClick={handleRetryUpload}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-text transition-all"
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    {t('kyc.upload.retry')}
+                  </button>
+                )}
+
+                {uploadState.status !== 'uploading' && (
+                  <button
+                    type="button"
+                    onClick={handleClearFile}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 transition-all"
+                  >
+                    <Upload size={13} aria-hidden="true" />
+                    {t('kyc.upload.replace')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {isSubmitSuccessful && (
         <p

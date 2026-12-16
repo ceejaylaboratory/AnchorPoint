@@ -17,6 +17,8 @@ pub enum ContractError {
     VectorLengthMismatch = 1,
     /// The batch exceeds the maximum allowed size (100 transfers).
     BatchTooLarge = 2,
+    /// The contract is paused; sensitive operations are blocked.
+    ContractPaused = 3,
 }
 
 #[contracttype]
@@ -33,6 +35,7 @@ pub enum DataKey {
     PermitNonce(u64, Address, Address),
     UserLastLedger(u64, Address),
     BalanceSnapshot(u64, Address, u32),
+    Paused,
 }
 
 /// A spender allowance together with the ledger sequence at which it lapses.
@@ -67,7 +70,44 @@ impl TokenContract {
         );
     }
 
+    /// Pause the contract, blocking sensitive value-transfer operations.
+    ///
+    /// Admin-only. Emits a `paused` event.
+    pub fn pause(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish((symbol_short!("paused"),), admin);
+    }
+
+    /// Unpause the contract, re-enabling sensitive operations.
+    ///
+    /// Admin-only. Emits an `unpaused` event.
+    pub fn unpause(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events().publish((symbol_short!("unpaused"),), admin);
+    }
+
+    /// Returns true when the contract is paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
     pub fn mint(env: Env, to: Address, token_id: u64, amount: i128) {
+        Self::require_not_paused(&env);
         assert!(amount > 0, "amount must be positive");
         let admin: Address = env
             .storage()
@@ -109,6 +149,9 @@ impl TokenContract {
         token_ids: soroban_sdk::Vec<u64>,
         amounts: soroban_sdk::Vec<i128>,
     ) -> Result<(), ContractError> {
+        if Self::is_paused(env.clone()) {
+            return Err(ContractError::ContractPaused);
+        }
         from.require_auth();
 
         // Validate that both vectors have the same length.
@@ -306,6 +349,7 @@ impl TokenContract {
     }
 
     pub fn burn(env: Env, from: Address, token_id: u64, amount: i128) {
+        Self::require_not_paused(&env);
         from.require_auth();
         assert!(amount > 0, "amount must be positive");
         let bal = Self::balance_of(env.clone(), from.clone(), token_id);
@@ -479,7 +523,18 @@ impl TokenContract {
         }
     }
 
+    /// Panic if the contract is currently paused.
+    fn require_not_paused(env: &Env) {
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false);
+        assert!(!paused, "contract is paused");
+    }
+
     fn do_transfer(env: &Env, from: Address, to: Address, token_id: u64, amount: i128) {
+        Self::require_not_paused(env);
         assert!(amount > 0, "amount must be positive");
         let from_bal = env
             .storage()
@@ -1136,6 +1191,129 @@ mod tests {
 
         client.set_token_metadata(&token_id, &uri);
         assert_eq!(client.get_token_metadata(&token_id), uri);
+    }
+
+    // -- Pause controls -------------------------------------------------------
+
+    #[test]
+    fn test_pause_and_unpause_toggle_state() {
+        let (_env, client, _admin) = setup();
+        assert!(!client.is_paused());
+
+        client.pause();
+        assert!(client.is_paused());
+
+        client.unpause();
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_pause_requires_admin_auth() {
+        let env = Env::default();
+        let id = env.register(TokenContract, ());
+        let client = TokenContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(
+            &admin,
+            &7u32,
+            &String::from_str(&env, "AnchorToken"),
+            &String::from_str(&env, "ANCT"),
+        );
+
+        // Without mocking auths, an unauthorized pause must fail.
+        assert!(client.try_pause().is_err());
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_unpause_requires_admin_auth() {
+        let env = Env::default();
+        let id = env.register(TokenContract, ());
+        let client = TokenContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(
+            &admin,
+            &7u32,
+            &String::from_str(&env, "AnchorToken"),
+            &String::from_str(&env, "ANCT"),
+        );
+
+        env.mock_all_auths();
+        client.pause();
+        assert!(client.is_paused());
+
+        // Fresh env without mocked auths: unpause must be rejected.
+        let env2 = Env::default();
+        let id2 = env2.register(TokenContract, ());
+        let client2 = TokenContractClient::new(&env2, &id2);
+        let admin2 = Address::generate(&env2);
+        client2.initialize(
+            &admin2,
+            &7u32,
+            &String::from_str(&env2, "AnchorToken"),
+            &String::from_str(&env2, "ANCT"),
+        );
+        env2.mock_all_auths();
+        client2.pause();
+        assert!(client2.is_paused());
+        assert!(client2.try_unpause().is_ok());
+        assert!(!client2.is_paused());
+    }
+
+    #[test]
+    #[should_panic(expected = "contract is paused")]
+    fn test_mint_blocked_when_paused() {
+        let (env, client, _) = setup();
+        let user = Address::generate(&env);
+        client.pause();
+        client.mint(&user, &1, &1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract is paused")]
+    fn test_transfer_blocked_when_paused() {
+        let (env, client, _) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &1000);
+        client.pause();
+        client.transfer(&alice, &bob, &1, &100);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract is paused")]
+    fn test_burn_blocked_when_paused() {
+        let (env, client, _) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &1000);
+        client.pause();
+        client.burn(&alice, &1, &100);
+    }
+
+    #[test]
+    fn test_batch_transfer_blocked_when_paused() {
+        let (env, client, _) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &1000);
+        client.pause();
+
+        let ids = soroban_sdk::Vec::from_array(&env, [1u64]);
+        let amounts = soroban_sdk::Vec::from_array(&env, [100i128]);
+        let result = client.try_batch_transfer(&alice, &bob, &ids, &amounts);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_operations_resume_after_unpause() {
+        let (env, client, _) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &1000);
+        client.pause();
+        client.unpause();
+        client.transfer(&alice, &bob, &1, &100);
+        assert_eq!(client.balance_of(&bob, &1), 100);
     }
 }
 

@@ -11,6 +11,14 @@ use soroban_sdk::{
 #[repr(u32)]
 pub enum Error {
     CalculationOverflow = 1,
+    InvalidAmount = 2,
+    InsufficientStake = 3,
+    ArithmeticOverflow = 4,
+    Unauthorized = 5,
+    ContractPaused = 6,
+    ContractNotPaused = 7,
+    NotWhitelisted = 8,
+    AlreadyInitialized = 9,
 }
 
 // Fixed-point precision: 1e18
@@ -63,9 +71,9 @@ impl MultiTokenStaking {
     // ── Admin / Initialisation ────────────────────────────────────────────
 
     /// Initialise the contract once.
-    pub fn initialize(env: Env, admin: Address, stake_token: Address) {
+    pub fn initialize(env: Env, admin: Address, stake_token: Address) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            return Err(Error::AlreadyInitialized);
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -90,14 +98,14 @@ impl MultiTokenStaking {
         );
         env.events()
             .publish((symbol_short!("stk_init"),), (admin, stake_token));
+        Ok(())
     }
 
     /// Whitelist a new reward token.
-    pub fn add_reward_token(env: Env, admin: Address, reward_token: Address) {
+    pub fn add_reward_token(env: Env, admin: Address, reward_token: Address) -> Result<(), Error> {
         admin.require_auth();
-        let expected_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert_eq!(admin, expected_admin, "unauthorized");
-        Self::_check_not_paused(&env);
+        Self::_require_admin(&env, &admin)?;
+        Self::_check_not_paused(&env)?;
 
         let is_whitelisted = env
             .storage()
@@ -127,20 +135,28 @@ impl MultiTokenStaking {
             env.events()
                 .publish((symbol_short!("rwd_add"),), (admin, reward_token));
         }
+        Ok(())
     }
 
     /// Deposit `amount` of a specific reward token into the contract.
-    pub fn deposit_rewards(env: Env, from: Address, reward_token: Address, amount: i128) {
+    pub fn deposit_rewards(
+        env: Env,
+        from: Address,
+        reward_token: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
         from.require_auth();
-        assert!(amount > 0, "amount must be positive");
-        Self::_check_not_paused(&env);
+        Self::_validate_amount(amount)?;
+        Self::_check_not_paused(&env)?;
 
         let is_whitelisted = env
             .storage()
             .instance()
             .get(&DataKey::IsWhitelisted(reward_token.clone()))
             .unwrap_or(false);
-        assert!(is_whitelisted, "reward token not whitelisted");
+        if !is_whitelisted {
+            return Err(Error::NotWhitelisted);
+        }
 
         let total_staked: i128 = env
             .storage()
@@ -169,15 +185,14 @@ impl MultiTokenStaking {
             let added_rpt_u256 = amount_u256
                 .checked_mul(prec_u256)
                 .and_then(|v| v.checked_div(staked_u256))
-                .unwrap_or_else(|| panic!("rpt overflow"));
+                .ok_or(Error::ArithmeticOverflow)?;
 
-            let added_rpt = if added_rpt_u256 > U256::from(i128::MAX as u128) {
-                panic!("rpt overflow")
-            } else {
-                added_rpt_u256.as_i128()
-            };
+            if added_rpt_u256 > U256::from(i128::MAX as u128) {
+                return Err(Error::ArithmeticOverflow);
+            }
+            let added_rpt = added_rpt_u256.as_i128();
 
-            rpt = rpt.checked_add(added_rpt).expect("rpt overflow");
+            rpt = rpt.checked_add(added_rpt).ok_or(Error::ArithmeticOverflow)?;
             env.storage()
                 .instance()
                 .set(&DataKey::RewardPerTokenStored(reward_token.clone()), &rpt);
@@ -190,26 +205,29 @@ impl MultiTokenStaking {
         );
         env.events()
             .publish((symbol_short!("dep_rwd"), from, reward_token), amount);
+        Ok(())
     }
 
     // ── Admin: Pause/Unpause ─────────────────────────────────────────────
 
-    /// Pause contract operations (emergency).
-    pub fn pause(env: Env, admin: Address) {
+    /// Pause contract operations (emergency). Admin only.
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
-        let expected_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert_eq!(admin, expected_admin, "unauthorized");
+        Self::_require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
-        env.events().publish((symbol_short!("paused"),), ());
+        env.events()
+            .publish((symbol_short!("paused"),), (admin,));
+        Ok(())
     }
 
-    /// Unpause contract operations.
-    pub fn unpause(env: Env, admin: Address) {
+    /// Unpause contract operations. Admin only.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
-        let expected_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert_eq!(admin, expected_admin, "unauthorized");
+        Self::_require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
-        env.events().publish((symbol_short!("unpaused"),), ());
+        env.events()
+            .publish((symbol_short!("unpaused"),), (admin,));
+        Ok(())
     }
 
     /// Check if contract is paused.
@@ -222,12 +240,24 @@ impl MultiTokenStaking {
 
     // ── Staking ───────────────────────────────────────────────────────────
 
-    pub fn stake(env: Env, user: Address, amount: i128) {
+    pub fn stake(env: Env, user: Address, amount: i128) -> Result<(), Error> {
         user.require_auth();
-        assert!(amount > 0, "amount must be positive");
-        Self::_check_not_paused(&env);
+        Self::_validate_amount(amount)?;
+        Self::_check_not_paused(&env)?;
 
         Self::_update_rewards(&env, &user);
+
+        let prev: i128 = Self::_stake_of(&env, &user);
+        let new_stake = prev.checked_add(amount).ok_or(Error::ArithmeticOverflow)?;
+
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TotalStaked)
+            .unwrap_or(0);
+        let new_total = total
+            .checked_add(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
 
         let stake_token: Address = env.storage().instance().get(&DataKey::StakeToken).unwrap();
         token::Client::new(&env, &stake_token).transfer(
@@ -236,51 +266,48 @@ impl MultiTokenStaking {
             &amount,
         );
 
-        let prev: i128 = Self::_stake_of(&env, &user);
-        env.storage().persistent().set(
-            &DataKey::Stake(user.clone()),
-            &prev.checked_add(amount).expect("stake overflow"),
-        );
-
-        let total: i128 = env
-            .storage()
+        env.storage()
+            .persistent()
+            .set(&DataKey::Stake(user.clone()), &new_stake);
+        env.storage()
             .instance()
-            .get(&DataKey::TotalStaked)
-            .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalStaked,
-            &total.checked_add(amount).expect("total staked overflow"),
-        );
+            .set(&DataKey::TotalStaked, &new_total);
 
         // Topic: event name only; user + amount in data.
         env.events()
             .publish((symbol_short!("staked"),), (user, amount));
+        Ok(())
     }
 
-    pub fn unstake(env: Env, user: Address, amount: i128) {
+    pub fn unstake(env: Env, user: Address, amount: i128) -> Result<(), Error> {
         user.require_auth();
-        assert!(amount > 0, "amount must be positive");
-        Self::_check_not_paused(&env);
+        Self::_validate_amount(amount)?;
+        Self::_check_not_paused(&env)?;
 
         let prev = Self::_stake_of(&env, &user);
-        assert!(prev >= amount, "insufficient stake");
+        if prev < amount {
+            return Err(Error::InsufficientStake);
+        }
 
-        Self::_update_rewards(&env, &user);
-
-        env.storage().persistent().set(
-            &DataKey::Stake(user.clone()),
-            &prev.checked_sub(amount).expect("stake underflow"),
-        );
+        let new_stake = prev.checked_sub(amount).ok_or(Error::ArithmeticOverflow)?;
 
         let total: i128 = env
             .storage()
             .instance()
             .get(&DataKey::TotalStaked)
             .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalStaked,
-            &total.checked_sub(amount).expect("total staked underflow"),
-        );
+        let new_total = total
+            .checked_sub(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+
+        Self::_update_rewards(&env, &user);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Stake(user.clone()), &new_stake);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalStaked, &new_total);
 
         let stake_token: Address = env.storage().instance().get(&DataKey::StakeToken).unwrap();
         token::Client::new(&env, &stake_token).transfer(
@@ -292,33 +319,38 @@ impl MultiTokenStaking {
         // Topic: event name only; user + amount in data.
         env.events()
             .publish((symbol_short!("unstaked"),), (user, amount));
+        Ok(())
     }
 
     // ── Emergency Withdraw ─────────────────────────────────────────────────
 
     /// Withdraw entire stake directly when contract is paused, without reward updates.
     /// This function is EXCLUSIVELY available when the contract is paused.
-    pub fn emergency_withdraw(env: Env, user: Address) {
+    pub fn emergency_withdraw(env: Env, user: Address) -> Result<(), Error> {
         user.require_auth();
-        Self::_require_paused(&env);
+        Self::_require_paused(&env)?;
 
         let amount = Self::_stake_of(&env, &user);
-        assert!(amount > 0, "no stake to withdraw");
-
-        // Update storage
-        env.storage()
-            .persistent()
-            .set(&DataKey::Stake(user.clone()), &0_i128);
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
 
         let total: i128 = env
             .storage()
             .instance()
             .get(&DataKey::TotalStaked)
             .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalStaked,
-            &total.checked_sub(amount).expect("total staked underflow"),
-        );
+        let new_total = total
+            .checked_sub(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+
+        // Update storage
+        env.storage()
+            .persistent()
+            .set(&DataKey::Stake(user.clone()), &0_i128);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalStaked, &new_total);
 
         // Transfer tokens
         let stake_token: Address = env.storage().instance().get(&DataKey::StakeToken).unwrap();
@@ -330,15 +362,16 @@ impl MultiTokenStaking {
 
         env.events()
             .publish((symbol_short!("emer_wd"),), (user, amount));
+        Ok(())
     }
 
     // ── Claiming ──────────────────────────────────────────────────────────
 
     /// Claim a specific reward token.
-    pub fn claim(env: Env, user: Address, reward_token: Address) -> i128 {
+    pub fn claim(env: Env, user: Address, reward_token: Address) -> Result<i128, Error> {
         user.require_auth();
-        Self::_check_not_paused(&env);
-        Self::_update_reward_for_token(&env, &user, &reward_token);
+        Self::_check_not_paused(&env)?;
+        Self::_update_reward_for_token(&env, &user, &reward_token)?;
 
         let accrued: i128 = env
             .storage()
@@ -371,13 +404,13 @@ impl MultiTokenStaking {
         env.events()
             .publish((symbol_short!("claimed"),), (user, reward_token, reward));
 
-        reward
+        Ok(reward)
     }
 
     /// Claim all whitelisted reward tokens.
-    pub fn claim_all(env: Env, user: Address) {
+    pub fn claim_all(env: Env, user: Address) -> Result<(), Error> {
         user.require_auth();
-        Self::_check_not_paused(&env);
+        Self::_check_not_paused(&env)?;
         let reward_tokens: Vec<Address> = env
             .storage()
             .instance()
@@ -386,7 +419,7 @@ impl MultiTokenStaking {
 
         for reward_token in reward_tokens.iter() {
             // Claim each one internally without separate require_auth since it's already done
-            Self::_update_reward_for_token(&env, &user, &reward_token);
+            Self::_update_reward_for_token(&env, &user, &reward_token)?;
 
             let accrued: i128 = env
                 .storage()
@@ -415,6 +448,7 @@ impl MultiTokenStaking {
                 reward,
             );
         }
+        Ok(())
     }
 
     // ── Views ─────────────────────────────────────────────────────────────
@@ -444,18 +478,17 @@ impl MultiTokenStaking {
         let delta = if delta_rpt > 0 && stake > 0 {
             let num = U256::from(stake as u128)
                 .checked_mul(U256::from(delta_rpt as u128))
-                .unwrap_or_else(|| panic!("rewards overflow"));
+                .unwrap_or(U256::from(i128::MAX as u128));
             if num > U256::from(i128::MAX as u128) {
-                panic!("rewards overflow");
+                i128::MAX
+            } else {
+                num.as_i128()
             }
-            num.as_i128()
         } else {
             0
         };
 
-        let total_accrued = accrued
-            .checked_add(delta)
-            .unwrap_or_else(|| panic!("rewards overflow"));
+        let total_accrued = accrued.saturating_add(delta);
         total_accrued.checked_div(PRECISION).unwrap_or(0)
     }
 
@@ -534,15 +567,9 @@ impl MultiTokenStaking {
         description: String,
         icon_url: String,
         website: String,
-    ) {
+    ) -> Result<(), Error> {
         caller.require_auth();
-
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("admin not found");
-        assert!(caller == admin, "only admin can update contract metadata");
+        Self::_require_admin(&env, &caller)?;
 
         let meta = ContractMetadata {
             description,
@@ -552,6 +579,7 @@ impl MultiTokenStaking {
         env.storage().instance().set(&DataKey::ContractMeta, &meta);
 
         env.events().publish((symbol_short!("meta_upd"),), meta);
+        Ok(())
     }
 
     /// Return the current contract branding metadata.
@@ -564,20 +592,41 @@ impl MultiTokenStaking {
 
     // ── Internal helpers ──────────────────────────────────────────────────
 
-    fn _check_not_paused(env: &Env) {
-        if Self::is_paused(env.clone()) {
-            panic!("contract is paused");
+    fn _validate_amount(amount: i128) -> Result<(), Error> {
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
         }
+        Ok(())
+    }
+
+    fn _require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::Unauthorized)?;
+        if *caller != admin {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn _check_not_paused(env: &Env) -> Result<(), Error> {
+        if Self::is_paused(env.clone()) {
+            return Err(Error::ContractPaused);
+        }
+        Ok(())
     }
 
     /// Asserts that the contract IS paused (for emergency operations only).
-    fn _require_paused(env: &Env) {
+    fn _require_paused(env: &Env) -> Result<(), Error> {
         if !Self::is_paused(env.clone()) {
-            panic!("contract not paused");
+            return Err(Error::ContractNotPaused);
         }
+        Ok(())
     }
 
-    fn _update_rewards(env: &Env, user: &Address) {
+    fn _update_rewards(env: &Env, user: &Address) -> Result<(), Error> {
         let reward_tokens: Vec<Address> = env
             .storage()
             .instance()
@@ -585,11 +634,16 @@ impl MultiTokenStaking {
             .unwrap_or_else(|| Vec::new(env));
 
         for reward_token in reward_tokens.iter() {
-            Self::_update_reward_for_token(env, user, &reward_token);
+            Self::_update_reward_for_token(env, user, &reward_token)?;
         }
+        Ok(())
     }
 
-    fn _update_reward_for_token(env: &Env, user: &Address, reward_token: &Address) {
+    fn _update_reward_for_token(
+        env: &Env,
+        user: &Address,
+        reward_token: &Address,
+    ) -> Result<(), Error> {
         let rpt: i128 = env
             .storage()
             .instance()
@@ -614,9 +668,9 @@ impl MultiTokenStaking {
         let delta = if delta_rpt > 0 && stake > 0 {
             let num = U256::from(stake as u128)
                 .checked_mul(U256::from(delta_rpt as u128))
-                .unwrap_or_else(|| panic!("rewards overflow"));
+                .ok_or(Error::ArithmeticOverflow)?;
             if num > U256::from(i128::MAX as u128) {
-                panic!("rewards overflow");
+                return Err(Error::ArithmeticOverflow);
             }
             num.as_i128()
         } else {
@@ -629,9 +683,10 @@ impl MultiTokenStaking {
                 .persistent()
                 .get(&DataKey::Rewards(user.clone(), reward_token.clone()))
                 .unwrap_or(0);
+            let new_rewards = prev.checked_add(delta).ok_or(Error::ArithmeticOverflow)?;
             env.storage().persistent().set(
                 &DataKey::Rewards(user.clone(), reward_token.clone()),
-                &prev.checked_add(delta).expect("rewards overflow"),
+                &new_rewards,
             );
         }
 
@@ -640,6 +695,7 @@ impl MultiTokenStaking {
             &DataKey::UserRewardPerTokenPaid(user.clone(), reward_token.clone()),
             &rpt,
         );
+        Ok(())
     }
 
     fn _stake_of(env: &Env, user: &Address) -> i128 {
@@ -820,27 +876,27 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "only admin can update contract metadata")]
     fn test_update_contract_meta_non_admin() {
         let (env, contract_id, _, alice, _, _, _) = setup();
         let client = MultiTokenStakingClient::new(&env, &contract_id);
 
-        client.update_contract_meta(
+        let res = client.try_update_contract_meta(
             &alice,
             &String::from_str(&env, "Hacked"),
             &String::from_str(&env, ""),
             &String::from_str(&env, ""),
         );
+        assert_eq!(res, Err(Ok(Error::Unauthorized)));
     }
 
     #[test]
-    #[should_panic(expected = "contract is paused")]
     fn test_normal_unstake_when_paused() {
         let (env, contract_id, admin, alice, _bob, _rwd1, _rwd2) = setup();
         let client = MultiTokenStakingClient::new(&env, &contract_id);
         client.stake(&alice, &500_000);
         client.pause(&admin);
-        client.unstake(&alice, &100_000); // Should panic
+        let res = client.try_unstake(&alice, &100_000);
+        assert_eq!(res, Err(Ok(Error::ContractPaused)));
     }
 
     #[test]

@@ -248,3 +248,70 @@ export function validateAll(
   }
   return errors;
 }
+
+/** Accepted MIME types for KYC document uploads (mirrors backend rules). */
+export const KYC_ACCEPTED_MIME_TYPES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+] as const;
+
+export type KycMimeType = (typeof KYC_ACCEPTED_MIME_TYPES)[number];
+
+/** Maximum KYC file size in bytes (10 MB, mirrors backend rules). */
+export const KYC_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
+
+/** Human-readable max size used in user-facing messages. */
+export const KYC_MAX_FILE_SIZE_LABEL = '10 MB';
+
+/** File extensions accepted for KYC uploads. */
+export const KYC_ACCEPTED_EXTENSIONS = ['.pdf', '.jpg', '.jpeg', '.png'] as const;
+
+/** Value for an <input type="file" accept="..."> attribute. */
+export const KYC_ACCEPT_ATTR = [
+  ...KYC_ACCEPTED_MIME_TYPES,
+  ...KYC_ACCEPTED_EXTENSIONS,
+].join(',');
+
+export type KycFileErrorCode = 'unsupported_type' | 'too_large' | 'empty';
+
+export interface KycFileValidationResult {
+  valid: boolean;
+  errorCode?: KycFileErrorCode;
+  error?: string;
+}
+
+const KYC_TYPE_MESSAGE =
+  'Unsupported file type. Please upload a PDF, JPG, or PNG file.';
+const KYC_SIZE_MESSAGE = `File is too large. Maximum allowed size is ${KYC_MAX_FILE_SIZE_LABEL}.`;
+const KYC_EMPTY_MESSAGE = 'File is empty. Please choose a different file.';
+
+function isAcceptedKycType(file: File): boolean {
+  const type = (file.type || '').toLowerCase();
+  if (type) {
+    return (KYC_ACCEPTED_MIME_TYPES as readonly string[]).includes(type);
+  }
+  // Fall back to extension when the browser does not report a MIME type.
+  const name = (file.name || '').toLowerCase();
+  return KYC_ACCEPTED_EXTENSIONS.some((ext) => name.endsWith(ext));
+}
+
+/**
+ * Validate a KYC upload file against the backend size/type rules.
+ * Returns a typed result with a clear user-facing error message.
+ */
+export function validateKycFile(file: File): KycFileValidationResult {
+  if (!file || file.size === 0) {
+    return { valid: false, errorCode: 'empty', error: KYC_EMPTY_MESSAGE };
+  }
+
+  if (!isAcceptedKycType(file)) {
+    return { valid: false, errorCode: 'unsupported_type', error: KYC_TYPE_MESSAGE };
+  }
+
+  if (file.size > KYC_MAX_FILE_SIZE_BYTES) {
+    return { valid: false, errorCode: 'too_large', error: KYC_SIZE_MESSAGE };
+  }
+
+  return { valid: true };
+}

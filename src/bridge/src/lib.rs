@@ -61,6 +61,8 @@ pub enum DataKey {
     ReplayWindowLedgers,
     /// Processing ledger for a hash; separate to preserve the legacy bool value.
     ProcessedAt(BytesN<32>),
+    /// Paused flag for emergency circuit breaker.
+    Paused,
 }
 
 #[contract]
@@ -126,6 +128,52 @@ impl Bridge {
             .set(&DataKey::ReplayWindowLedgers, &ledgers);
     }
 
+    /// Pause the bridge (admin only). Blocks all value-moving operations.
+    pub fn pause(env: Env, admin: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        assert!(admin == stored_admin, "unauthorized");
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events()
+            .publish((symbol_short!("paused"),), (admin, true));
+    }
+
+    /// Unpause the bridge (admin only).
+    pub fn unpause(env: Env, admin: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        assert!(admin == stored_admin, "unauthorized");
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events()
+            .publish((symbol_short!("paused"),), (admin, false));
+    }
+
+    /// Returns whether the bridge is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Guard that reverts when the bridge is paused.
+    fn require_not_paused(env: &Env) {
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false);
+        assert!(!paused, "contract is paused");
+    }
+
     // -----------------------------------------------------------------------
     // Core bridge logic
     // -----------------------------------------------------------------------
@@ -145,6 +193,8 @@ impl Bridge {
     ///   5. Updates the last relayer activity timestamp.
     pub fn process_message(env: Env, relayer: Address, msg: BridgeMessage) {
         relayer.require_auth();
+        Self::require_not_paused(&env);
+        assert!(msg.amount > 0, "amount must be positive");
 
         // 1. Verify signature
         let relayer_key: BytesN<32> = env
@@ -278,12 +328,14 @@ impl Bridge {
         locked_amount: i128,
     ) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         let stored_admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
             .expect("admin not set");
         assert!(admin == stored_admin, "unauthorized");
+        assert!(locked_amount >= 0, "locked amount must be non-negative");
 
         let timestamp = env.ledger().timestamp();
         env.storage().instance().set(
@@ -417,6 +469,7 @@ impl Bridge {
     /// Allows users to withdraw their locked assets when emergency mode is active.
     pub fn emergency_withdraw(env: Env, user: Address, token: Address, amount: i128) {
         user.require_auth();
+        assert!(amount > 0, "amount must be positive");
 
         // Check if emergency mode is active
         let emergency_mode: bool = env
@@ -995,5 +1048,85 @@ mod tests {
 
         assert_eq!(client.get_collateralization_ratio(&chain1, &token), 20000); // 200%
         assert_eq!(client.get_collateralization_ratio(&chain2, &token), 20000); // 200%
+    }
+
+    #[test]
+    fn test_pause_blocks_process_message() {
+        let (env, client, admin, relayer, _, secret) = setup_with_secret();
+        let source_chain = 1u32;
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+        let recipient = Address::generate(&env);
+
+        client.pause(&admin);
+        assert!(client.is_paused());
+
+        let mut msg = create_bridge_message(
+            &env,
+            source_chain,
+            recipient,
+            token_id.address(),
+            1000,
+            BridgeOp::Mint,
+        );
+        msg.signature = sign_message(&env, &secret, &msg.message_hash.to_array());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.process_message(&relayer, &msg);
+        }));
+        assert!(result.is_err());
+
+        client.unpause(&admin);
+        assert!(!client.is_paused());
+        client.process_message(&relayer, &msg);
+    }
+
+    #[test]
+    fn test_pause_blocks_update_source_locked() {
+        let (env, client, admin, _, _) = setup();
+        let token = Address::generate(&env);
+
+        client.pause(&admin);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.update_source_locked(&admin, &1u32, &token, &1000);
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_only_admin_can_pause_and_unpause() {
+        let (env, client, _admin, _relayer, _) = setup();
+        let attacker = Address::generate(&env);
+
+        let pause_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.pause(&attacker);
+        }));
+        assert!(pause_result.is_err());
+
+        let unpause_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.unpause(&attacker);
+        }));
+        assert!(unpause_result.is_err());
+    }
+
+    #[test]
+    fn test_zero_amount_rejected() {
+        let (env, client, admin, relayer, _, secret) = setup_with_secret();
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+        let recipient = Address::generate(&env);
+
+        let mut msg = create_bridge_message(
+            &env,
+            1u32,
+            recipient,
+            token_id.address(),
+            0,
+            BridgeOp::Mint,
+        );
+        msg.signature = sign_message(&env, &secret, &msg.message_hash.to_array());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.process_message(&relayer, &msg);
+        }));
+        assert!(result.is_err());
     }
 }

@@ -11,6 +11,27 @@ use ethnum::U256;
 pub enum SwapError {
     SlippageExceeded = 1,
     InvariantViolation = 2,
+    DeadlineExpired = 3,
+    InvalidAmount = 4,
+    ArithmeticOverflow = 5,
+    ZeroLiquidity = 6,
+    InsufficientLiquidity = 7,
+    InvalidTickRange = 8,
+    InvalidPriceLimit = 9,
+    InvalidToken = 10,
+    InvalidSqrtPrice = 11,
+    TickNotInitialized = 12,
+    PositionNotFound = 13,
+    AlreadyInitialized = 14,
+    NotInitialized = 15,
+    InvalidFeeRate = 16,
+    ReferrerAlreadySet = 17,
+    SelfReferral = 18,
+    TokenDecimalMismatch = 19,
+    TickAlreadyInitialized = 20,
+    InvalidTickSpacing = 21,
+    SqrtPriceMismatch = 22,
+    InsufficientPositionLiquidity = 23,
 }
 
 /// Fetch the decimal precision of a token contract dynamically.
@@ -107,6 +128,10 @@ pub enum DataKey {
     VolumeTracker,
     // Sqrt price associated with an initialized tick
     TickSqrtPrice(i32),
+    // Emergency pause flag
+    Paused,
+    // Admin address allowed to pause/unpause
+    Admin,
 }
 
 #[contract]
@@ -331,19 +356,78 @@ impl MultiAssetSwap {
             panic_with_error!(env, SwapError::InvariantViolation);
         }
     }
+
+    /// Returns true when the contract is paused.
+    fn is_paused(env: &Env) -> bool {
+        env.storage().instance().get(&DataKey::Paused).unwrap_or(false)
+    }
+
+    /// Reverts with `SwapError::Paused`-equivalent guard when the contract is paused.
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env) {
+            panic!("contract is paused");
+        }
+    }
+
+    /// Reverts when the supplied deadline (unix seconds) has passed.
+    /// A deadline of 0 disables the check.
+    fn require_deadline(env: &Env, deadline: u64) {
+        if deadline != 0 && env.ledger().timestamp() > deadline {
+            panic_with_error!(env, SwapError::DeadlineExpired);
+        }
+    }
+
+    /// Checked multiplication of two i128 values, reverting with a typed error.
+    fn checked_mul_i128(env: &Env, a: i128, b: i128) -> i128 {
+        match a.checked_mul(b) {
+            Some(v) => v,
+            None => panic_with_error!(env, SwapError::ArithmeticOverflow),
+        }
+    }
+
+    /// Checked addition of two i128 values, reverting with a typed error.
+    fn checked_add_i128(env: &Env, a: i128, b: i128) -> i128 {
+        match a.checked_add(b) {
+            Some(v) => v,
+            None => panic_with_error!(env, SwapError::ArithmeticOverflow),
+        }
+    }
+
+    /// Checked subtraction of two i128 values, reverting with a typed error.
+    fn checked_sub_i128(env: &Env, a: i128, b: i128) -> i128 {
+        match a.checked_sub(b) {
+            Some(v) => v,
+            None => panic_with_error!(env, SwapError::ArithmeticOverflow),
+        }
+    }
 }
 
 #[contractimpl]
 impl MultiAssetSwap {
     /// Initializes the swap pool with concentrated liquidity.
-    pub fn initialize(env: Env, token_a: Address, token_b: Address, sqrt_price_x96: u128, tick: i32) {
+    /// `admin` is the only address allowed to pause/unpause the contract.
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        token_a: Address,
+        token_b: Address,
+        sqrt_price_x96: u128,
+        tick: i32,
+    ) {
         if env.storage().instance().has(&DataKey::TokenA) {
-            panic!("already initialized");
+            panic_with_error!(env, SwapError::AlreadyInitialized);
         }
         
-        // Validate tick bounds
-        assert!(tick >= MIN_TICK && tick <= MAX_TICK, "tick out of bounds");
+        // Validate inputs early
+        if tick < MIN_TICK || tick > MAX_TICK {
+            panic_with_error!(env, SwapError::InvalidTickRange);
+        }
+        if sqrt_price_x96 == 0 {
+            panic_with_error!(env, SwapError::InvalidSqrtPrice);
+        }
         
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::TokenA, &token_a);
         env.storage().instance().set(&DataKey::TokenB, &token_b);
         
@@ -365,8 +449,38 @@ impl MultiAssetSwap {
         env.storage().instance().set(&DataKey::ReferralFeeRate, &100_u32); // 1% referral fee by default
         env.events().publish(
             (symbol_short!("pool_init"),),
-            (token_a, token_b, sqrt_price_x96, tick),
+            (admin, token_a, token_b, sqrt_price_x96, tick),
         );
+    }
+
+    /// Emergency circuit breaker: pauses all value-transferring operations.
+    /// Admin-only. Emits a `paused` event.
+    pub fn pause(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(env, SwapError::NotInitialized));
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish((symbol_short!("paused"),), admin);
+    }
+
+    /// Resumes operations after a pause. Admin-only. Emits an `unpaused` event.
+    pub fn unpause(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(env, SwapError::NotInitialized));
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events().publish((symbol_short!("unpaused"),), admin);
+    }
+
+    /// Returns whether the contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        Self::is_paused(&env)
     }
 
     /// Initialize a tick with its canonical Q96 square-root price.
@@ -417,6 +531,13 @@ impl MultiAssetSwap {
     }
 
     /// Creates a new position with concentrated liquidity.
+    ///
+    /// Slippage / deadline semantics:
+    /// - `amount0_min` / `amount1_min`: minimum acceptable token amounts actually
+    ///   deposited. The call reverts with `SwapError::SlippageExceeded` if the
+    ///   computed deposit for either token is below the bound.
+    /// - `deadline`: unix timestamp (seconds) after which the call reverts with
+    ///   `SwapError::DeadlineExpired`. A value of `0` disables the check.
     pub fn mint(
         env: Env,
         recipient: Address,
@@ -424,14 +545,30 @@ impl MultiAssetSwap {
         tick_upper: i32,
         amount0_desired: i128,
         amount1_desired: i128,
+        amount0_min: i128,
+        amount1_min: i128,
+        deadline: u64,
     ) -> (i128, i128, i128) {
+        Self::require_not_paused(&env);
+        Self::require_deadline(&env, deadline);
         recipient.require_auth();
         
-        // Validate ticks
-        assert!(tick_lower >= MIN_TICK && tick_lower < tick_upper, "invalid tick range");
-        assert!(tick_upper <= MAX_TICK, "tick out of bounds");
-        assert!(tick_lower % TICK_SPACING == 0 && tick_upper % TICK_SPACING == 0, "invalid tick spacing");
-        assert!(amount0_desired > 0 || amount1_desired > 0, "zero liquidity");
+        // Validate inputs early
+        if tick_lower < MIN_TICK || tick_lower >= tick_upper || tick_upper > MAX_TICK {
+            panic_with_error!(env, SwapError::InvalidTickRange);
+        }
+        if tick_lower % TICK_SPACING != 0 || tick_upper % TICK_SPACING != 0 {
+            panic_with_error!(env, SwapError::InvalidTickSpacing);
+        }
+        if amount0_desired < 0 || amount1_desired < 0 {
+            panic_with_error!(env, SwapError::InvalidAmount);
+        }
+        if amount0_desired == 0 && amount1_desired == 0 {
+            panic_with_error!(env, SwapError::ZeroLiquidity);
+        }
+        if amount0_min < 0 || amount1_min < 0 {
+            panic_with_error!(env, SwapError::InvalidAmount);
+        }
         
         let token_a: Address = env.storage().instance().get(&DataKey::TokenA).expect("not initialized");
         let token_b: Address = env.storage().instance().get(&DataKey::TokenB).expect("not initialized");
@@ -455,7 +592,9 @@ impl MultiAssetSwap {
             Self::get_liquidity_for_amount1(sqrt_price_lower_x96, sqrt_price_upper_x96, amount1_desired)
         };
         
-        assert!(liquidity > 0, "insufficient liquidity amount");
+        if liquidity <= 0 {
+            panic_with_error!(env, SwapError::ZeroLiquidity);
+        }
         
         // Calculate actual token amounts needed
         let amount0 = if current_sqrt_price_x96 < sqrt_price_lower_x96 {
@@ -473,6 +612,11 @@ impl MultiAssetSwap {
         } else {
             Self::get_amount1_for_liquidity(sqrt_price_lower_x96, sqrt_price_upper_x96, liquidity)
         };
+        
+        // Slippage protection on deposited amounts
+        if amount0 < amount0_min || amount1 < amount1_min {
+            panic_with_error!(env, SwapError::SlippageExceeded);
+        }
         
         // Transfer tokens from user
         let contract_addr = env.current_contract_address();
@@ -496,27 +640,29 @@ impl MultiAssetSwap {
             tokens_owed_1: 0,
         });
         
-        // Update position liquidity
-        position.liquidity += liquidity;
+        // Update position liquidity (checked)
+        let is_new_position = position.liquidity == 0;
+        position.liquidity = Self::checked_add_i128(&env, position.liquidity, liquidity);
         env.storage().instance().set(&position_key, &position);
         
         // Add to user positions list if new
-        if position.liquidity == liquidity {
+        if is_new_position {
             let mut positions: Vec<(i32, i32)> = env.storage().instance().get(&DataKey::UserPositions(recipient.clone())).unwrap_or_else(|| Vec::new(&env));
             positions.push_back((tick_lower, tick_upper));
             env.storage().instance().set(&DataKey::UserPositions(recipient.clone()), &positions);
         }
         
         // Update ticks
-        Self::update_tick(&env, tick_lower, liquidity as i128, true);
-        Self::update_tick(&env, tick_upper, liquidity as i128, false);
+        Self::update_tick(&env, tick_lower, liquidity, true);
+        Self::update_tick(&env, tick_upper, liquidity, false);
         
         // Update pool liquidity if current price is within range
         let current_tick: i32 = env.storage().instance().get(&DataKey::CurrentTick).expect("not initialized");
         let liquidity_before: i128 = env.storage().instance().get(&DataKey::CurrentLiquidity).unwrap_or(0);
         if tick_lower <= current_tick && current_tick < tick_upper {
             let current_liquidity: i128 = env.storage().instance().get(&DataKey::CurrentLiquidity).unwrap_or(0);
-            env.storage().instance().set(&DataKey::CurrentLiquidity, &(current_liquidity + liquidity));
+            let new_liquidity = Self::checked_add_i128(&env, current_liquidity, liquidity);
+            env.storage().instance().set(&DataKey::CurrentLiquidity, &new_liquidity);
         }
         
         // Invariant: adding liquidity must not decrease k at the current price.
@@ -543,12 +689,18 @@ impl MultiAssetSwap {
             fee_growth_outside_1x128: 0,
         });
         
-        tick_data.liquidity_gross = tick_data.liquidity_gross.checked_add(liquidity_delta.abs()).unwrap_or(i128::MAX);
+        let delta_abs = liquidity_delta.checked_abs().unwrap_or_else(|| {
+            panic_with_error!(env, SwapError::ArithmeticOverflow)
+        });
+        tick_data.liquidity_gross = match tick_data.liquidity_gross.checked_add(delta_abs) {
+            Some(v) => v,
+            None => panic_with_error!(env, SwapError::ArithmeticOverflow),
+        };
         
         if lower {
-            tick_data.liquidity_net += liquidity_delta;
+            tick_data.liquidity_net = Self::checked_add_i128(env, tick_data.liquidity_net, liquidity_delta);
         } else {
-            tick_data.liquidity_net -= liquidity_delta;
+            tick_data.liquidity_net = Self::checked_sub_i128(env, tick_data.liquidity_net, liquidity_delta);
         }
         
         if tick_data.liquidity_gross == 0 {
@@ -569,7 +721,7 @@ impl MultiAssetSwap {
     fn cross_tick(env: &Env, tick: i32, liquidity: i128) -> i128 {
         let tick_key = DataKey::Tick(tick);
         if let Some(tick_data) = env.storage().instance().get::<DataKey, Tick>(&tick_key) {
-            return liquidity + tick_data.liquidity_net;
+            return Self::checked_add_i128(env, liquidity, tick_data.liquidity_net);
         }
         liquidity
     }
@@ -605,18 +757,14 @@ impl MultiAssetSwap {
         let now = env.ledger().timestamp();
         
         // Check if we need to rotate window
-        if now >= tracker.window_start + WINDOW_SIZE {
+        if now >= tracker.window_start.saturating_add(WINDOW_SIZE) {
             tracker.window_start = now;
             tracker.volume = amount_in;
             tracker.price_change_sum = 0;
         } else {
-            tracker.volume += amount_in;
-            let price_diff = if new_sqrt_price > tracker.last_sqrt_price {
-                new_sqrt_price - tracker.last_sqrt_price
-            } else {
-                tracker.last_sqrt_price - new_sqrt_price
-            };
-            tracker.price_change_sum += price_diff;
+            tracker.volume = tracker.volume.saturating_add(amount_in);
+            let price_diff = new_sqrt_price.abs_diff(tracker.last_sqrt_price);
+            tracker.price_change_sum = tracker.price_change_sum.saturating_add(price_diff);
         }
         
         tracker.last_sqrt_price = new_sqrt_price;
