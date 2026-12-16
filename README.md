@@ -8,6 +8,18 @@ AnchorPoint is a premium, developer-first dashboard template designed for Stella
 - [Security policy](SECURITY.md) for private vulnerability reports
 - [Bug report](.github/ISSUE_TEMPLATE/bug_report.md) and [feature request](.github/ISSUE_TEMPLATE/feature_request.md) templates
 
+## Production Operations
+
+- [Service Level Objectives (SLOs)](docs/SLO.md) — availability, latency, transaction success rate, and queue lag targets, with alert-to-SLO mapping.
+- [Incident Response Runbook](docs/INCIDENT_RESPONSE_RUNBOOK.md) — severity levels, escalation paths, and communication procedures.
+
+## Security
+
+- [Key Management](docs/KEY_MANAGEMENT.md) — Stellar key types (signing, distribution, admin, contract admin), storage, access control, and rotation drills.
+- [KYC Encryption](docs/KYC_ENCRYPTION.md) — how customer PII is encrypted at rest and in transit.
+
+> Never commit private keys or secret values to this repository or to `.env` examples. Use placeholders only; secret scanning covers Stellar secret seed patterns (`S...`).
+
 ## Project Structure
 
 This is a monorepo containing:

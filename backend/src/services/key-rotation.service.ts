@@ -74,6 +74,8 @@ export class KeyRotationService {
     await cache.del(HOT_WALLET_KEYS_CACHE_KEY);
     this.refreshKeyMaterialInMemory();
 
+    // Rotation drill checklist step: re-encrypt all stored KYC/PII documents
+    // with the new key version so no rows remain bound to the retired key.
     const reencryptedDocuments = await reencryptStoredDocuments();
     logger.info('Re-encrypted stored KYC documents after key rotation', {
       count: reencryptedDocuments,
@@ -92,6 +94,10 @@ export class KeyRotationService {
    * Rotate the JWT signing key while keeping the previous key verifiable for
    * the configured grace period. New tokens are always signed with the new
    * primary secret (#1580).
+   *
+   * Rotation drill checklist step: run this after the encryption key rotation
+   * and verify that tokens issued before rotation still validate until the
+   * grace period expires, then confirm the previous secret is purged.
    */
   async rotateJwtSigningKey(): Promise<JwtKeyRotationResult> {
     const currentSettings = configService.getConfig();
