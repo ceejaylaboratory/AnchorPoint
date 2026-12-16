@@ -19,7 +19,11 @@ interface MigrationAnalysis {
   hasRenameTable: boolean;
   hasRenameColumn: boolean;
   affectedTables: string[];
+  hasApprovalMarker: boolean;
 }
+
+const APPROVAL_MARKER = /--\s*@approved-destructive\b/i;
+const MIGRATION_DIR_PATTERN = /^(\d{14})_[A-Za-z0-9_-]+$/;
 
 class MigrationIntegrityChecker {
   private migrationsDir: string;
@@ -42,6 +46,8 @@ class MigrationIntegrityChecker {
       await this.checkSchemaDrift();
       await this.analyzeDestructiveChanges();
       await this.validateMigrationFiles();
+      await this.checkRollbackScripts();
+      await this.checkMigrationSequence();
       await this.simulateRollback();
       
       this.printResults();
@@ -135,30 +141,34 @@ class MigrationIntegrityChecker {
     for (const migration of migrations) {
       const analysis = this.analyzeMigrationSQL(migration);
       
+      const approvalNote = analysis.hasApprovalMarker
+        ? ' (approved via @approved-destructive marker)'
+        : ' Add a "-- @approved-destructive" marker with review sign-off to allow this change.';
+
       if (analysis.hasDropTable) {
         this.addResult({
           name: `Destructive Change: ${migration.name}`,
-          passed: false,
-          message: `DROP TABLE detected in migration. Tables: ${analysis.affectedTables.join(', ')}`,
-          severity: 'error',
+          passed: analysis.hasApprovalMarker,
+          message: `DROP TABLE detected in migration. Tables: ${analysis.affectedTables.join(', ')}.${approvalNote}`,
+          severity: analysis.hasApprovalMarker ? 'warning' : 'error',
         });
       }
       
       if (analysis.hasDropColumn) {
         this.addResult({
           name: `Destructive Change: ${migration.name}`,
-          passed: false,
-          message: `DROP COLUMN detected in migration. This may cause data loss.`,
-          severity: 'error',
+          passed: analysis.hasApprovalMarker,
+          message: `DROP COLUMN detected in migration. This may cause data loss.${approvalNote}`,
+          severity: analysis.hasApprovalMarker ? 'warning' : 'error',
         });
       }
       
       if (analysis.hasDeleteData) {
         this.addResult({
           name: `Destructive Change: ${migration.name}`,
-          passed: false,
-          message: `DELETE statement detected in migration. This will remove data.`,
-          severity: 'error',
+          passed: analysis.hasApprovalMarker,
+          message: `DELETE statement detected in migration. This will remove data.${approvalNote}`,
+          severity: analysis.hasApprovalMarker ? 'warning' : 'error',
         });
       }
       
@@ -237,6 +247,129 @@ class MigrationIntegrityChecker {
   }
 
   /**
+   * Verify every migration directory ships a rollback script
+   */
+  private async checkRollbackScripts(): Promise<void> {
+    const migrations = this.getAllMigrations();
+
+    if (migrations.length === 0) {
+      this.addResult({
+        name: 'Rollback Scripts',
+        passed: true,
+        message: 'No migrations to check for rollback scripts',
+        severity: 'info',
+      });
+      return;
+    }
+
+    let missing = 0;
+
+    for (const migration of migrations) {
+      const rollbackPath = path.join(this.migrationsDir, migration, 'rollback.sql');
+
+      if (!fs.existsSync(rollbackPath)) {
+        this.addResult({
+          name: `Rollback Script: ${migration}`,
+          passed: false,
+          message: `Missing rollback.sql in migration directory "${migration}". Every migration must include a rollback script.`,
+          severity: 'error',
+        });
+        missing++;
+        continue;
+      }
+
+      const content = fs.readFileSync(rollbackPath, 'utf-8');
+
+      if (content.trim().length === 0) {
+        this.addResult({
+          name: `Rollback Script: ${migration}`,
+          passed: false,
+          message: `rollback.sql in migration "${migration}" is empty.`,
+          severity: 'error',
+        });
+        missing++;
+      }
+    }
+
+    if (missing === 0) {
+      this.addResult({
+        name: 'Rollback Scripts',
+        passed: true,
+        message: `All ${migrations.length} migrations include a rollback.sql`,
+        severity: 'info',
+      });
+    }
+  }
+
+  /**
+   * Validate migration directory names and sequential timestamps
+   */
+  private async checkMigrationSequence(): Promise<void> {
+    const migrations = this.getAllMigrations();
+
+    if (migrations.length === 0) {
+      this.addResult({
+        name: 'Migration Sequence',
+        passed: true,
+        message: 'No migrations to validate',
+        severity: 'info',
+      });
+      return;
+    }
+
+    let previousTimestamp: string | null = null;
+    let hasIssues = false;
+
+    for (const migration of migrations) {
+      const match = MIGRATION_DIR_PATTERN.exec(migration);
+
+      if (!match) {
+        this.addResult({
+          name: `Migration Naming: ${migration}`,
+          passed: false,
+          message: `Migration directory "${migration}" must follow the pattern <14-digit-timestamp>_<name>.`,
+          severity: 'error',
+        });
+        hasIssues = true;
+        continue;
+      }
+
+      const timestamp = match[1];
+
+      if (previousTimestamp !== null) {
+        if (timestamp === previousTimestamp) {
+          this.addResult({
+            name: `Migration Sequence: ${migration}`,
+            passed: false,
+            message: `Duplicate migration timestamp "${timestamp}" detected (previous: ${previousTimestamp}).`,
+            severity: 'error',
+          });
+          hasIssues = true;
+        } else if (timestamp < previousTimestamp) {
+          this.addResult({
+            name: `Migration Sequence: ${migration}`,
+            passed: false,
+            message: `Migration timestamp "${timestamp}" is out of order (must be greater than "${previousTimestamp}").`,
+            severity: 'error',
+          });
+          hasIssues = true;
+        }
+      }
+
+      previousTimestamp = timestamp;
+    }
+
+    if (!hasIssues) {
+      this.addResult({
+        name: 'Migration Sequence',
+        passed: true,
+        message: `All ${migrations.length} migrations have valid, sequential timestamps`,
+        severity: 'info',
+      });
+    }
+  }
+
+  /**
    * Simulate rollback to ensure idempotency
    */
   private async simulateRollback(): Promise<void> {
@@ -307,6 +440,8 @@ class MigrationIntegrityChecker {
     const sqlPath = path.join(migration.path, 'migration.sql');
     const sql = fs.readFileSync(sqlPath, 'utf-8').toUpperCase();
     
+    const rawSql = fs.readFileSync(sqlPath, 'utf-8');
+
     const analysis: MigrationAnalysis = {
       hasDropTable: /DROP\s+TABLE/i.test(sql),
       hasDropColumn: /DROP\s+COLUMN/i.test(sql),
@@ -315,6 +450,7 @@ class MigrationIntegrityChecker {
       hasRenameTable: /RENAME\s+TABLE/i.test(sql) || /ALTER\s+TABLE\s+\w+\s+RENAME\s+TO/i.test(sql),
       hasRenameColumn: /RENAME\s+COLUMN/i.test(sql),
       affectedTables: this.extractTableNames(sql),
+      hasApprovalMarker: APPROVAL_MARKER.test(rawSql),
     };
     
     return analysis;

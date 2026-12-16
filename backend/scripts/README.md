@@ -148,6 +148,58 @@ npm run migrate:dev
 3. Document in PR
 4. Proceed with caution
 
+## Migration & Backfill Playbook
+
+Production schema evolution follows an **expand → migrate → contract** pattern so that every deploy is safe to roll back and safe to run twice.
+
+### 1. Expand (additive-only)
+
+- Only **additive** changes are allowed in the expand phase: new nullable columns, new tables, new indexes (created concurrently where supported), new enum values.
+- Never rename or drop a column/table in the same release that introduces its replacement.
+- New columns must be nullable or have a default so existing rows remain valid.
+- Deploy the schema change first, then deploy application code that can write to **both** the old and new shape.
+
+### 2. Migrate (backfill)
+
+- Backfills run as **separate, resumable jobs** — never inside a migration transaction.
+- Use the template at [`backfill-template.ts`](./backfill-template.ts) as the starting point for every backfill script.
+- Backfills must be **idempotent**: re-running the job must not duplicate or corrupt data. Guard writes with a predicate on the target column (e.g. `WHERE new_column IS NULL`) or an upsert keyed on a stable identifier.
+- Process rows in **bounded batches** (default 500–1000) with a stable ordering key and a cursor/`id > lastId` loop so the job can be interrupted and resumed.
+- Log progress (batch number, rows processed, elapsed time) and support `--dry-run` and `--batch-size` flags.
+- Backfills must be safe to run while the application is live; avoid long-held locks and full-table rewrites.
+
+### 3. Contract (cleanup)
+
+- Only after the backfill has completed and been verified in production may a follow-up release:
+  - make the new column `NOT NULL` (after a default/backfill),
+  - drop the old column/table,
+  - remove dual-write code paths.
+- Contract changes are destructive and require an explicit rollback plan (see `generate-rollback.ts`).
+
+### 4. Versioned API contracts
+
+- API changes follow the same expand/contract rhythm: add the new field/endpoint alongside the old one, keep both until all clients migrate, then deprecate and remove.
+- Version breaking changes (e.g. `/v2/...`) rather than mutating an existing contract in place.
+- Document deprecation windows in the PR description and changelog.
+
+### 5. Rollback expectations
+
+- **Expand** steps are trivially reversible (drop the added column/table).
+- **Backfill** jobs are reversible by re-running with the inverse mapping, or by leaving the old column authoritative until contract.
+- **Contract** steps are not automatically reversible — restore from backup (`npm run db:backup`) and document manual steps in the migration's `rollback.sql`.
+- Every migration PR must state its rollback strategy.
+
+### 6. CI safety checks
+
+`npm run migrate:check` (see `migration-integrity-checker.ts`) runs in CI and enforces the basics:
+
+- flags destructive operations (`DROP TABLE`, `DROP COLUMN`, `DELETE`) for review,
+- detects schema drift and pending migrations,
+- validates migration file integrity and rollback script presence,
+- fails the build on errors so unsafe migrations cannot merge.
+
+Backfill scripts should be reviewed against this playbook in the same PR; CI verifies the schema side, reviewers verify idempotency and batching.
+
 ## Best Practices
 
 1. **Always run integrity checks** before deploying migrations
@@ -155,6 +207,8 @@ npm run migrate:dev
 3. **Test on staging** before production
 4. **Backup database** before destructive changes
 5. **Document breaking changes** in migration comments
+6. **Split expand and contract** into separate releases
+7. **Make backfills idempotent and batched** using `backfill-template.ts`
 
 ## Testing
 

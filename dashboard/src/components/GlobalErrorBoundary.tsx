@@ -1,6 +1,7 @@
 import { Component, ReactNode, ErrorInfo } from 'react';
 import { AlertTriangle, RefreshCcw, Copy, Check } from 'lucide-react';
 import { buildDiagnosticReport, formatDiagnosticReport, redactSensitiveData } from '../lib/diagnostics';
+import { captureException, isSentryEnabled } from '../lib/sentry';
 
 export { buildDiagnosticReport, formatDiagnosticReport, redactSensitiveData } from '../lib/diagnostics';
 
@@ -59,6 +60,16 @@ export class GlobalErrorBoundary extends Component<Props, State> {
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Uncaught error:', error, errorInfo);
     this.setState({ errorInfo });
+
+    // Forward to Sentry when configured; no-op otherwise. The Sentry client is
+    // configured with PII scrubbing (sendDefaultPii disabled + beforeSend scrub).
+    if (isSentryEnabled()) {
+      captureException(error, {
+        componentStack: errorInfo?.componentStack ?? undefined,
+        source: 'GlobalErrorBoundary',
+      });
+    }
+
     void reportError(error, errorInfo).then((ok) => {
       if (ok) this.setState({ reported: true });
     });

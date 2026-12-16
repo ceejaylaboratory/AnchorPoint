@@ -281,7 +281,13 @@ const envSchema = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((val: string) => val === 'true'),
+  // #1838: Optional Sentry error tracking. When SENTRY_DSN is unset, Sentry
+  // initialization is a no-op.
+  SENTRY_DSN: z.string().url().optional(),
+  SENTRY_ENVIRONMENT: z.string().min(1).optional(),
+  SENTRY_RELEASE: z.string().min(1).optional(),
 }).superRefine((data, ctx) => {
+=======
   if (data.KEY_MANAGEMENT_BACKEND === 'aws-kms' && !data.KMS_KEY_ID && !data.AWS_KMS_KEY_ARN) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -316,7 +322,10 @@ if (!parsed.success) {
   process.exit(1);
 }
 
-export const config = parsed.data;
+export const config = {
+  ...parsed.data,
+  SENTRY_ENVIRONMENT: parsed.data.SENTRY_ENVIRONMENT ?? parsed.data.NODE_ENV,
+};
 export type Config = typeof config;
 
 const SENSITIVE_CONFIG_KEYS = [

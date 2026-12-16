@@ -11,6 +11,7 @@ import {
   type WebhookDeliveryStore,
 } from './idempotentWebhook.service';
 import { enqueueWebhookRetry } from './webhookRetry.queue';
+import { webhookRejectsTotal } from '../utils/metrics';
 
 export interface TransactionWebhookRecord {
   id: string;
@@ -256,10 +257,15 @@ export const verifyWebhookSignature = (
   const providedBuffer = Buffer.from(providedSignature);
 
   if (expectedBuffer.length !== providedBuffer.length) {
+    webhookRejectsTotal.inc({ reason: 'invalid_signature' });
     return false;
   }
 
-  return timingSafeEqual(expectedBuffer, providedBuffer);
+  const isValid = timingSafeEqual(expectedBuffer, providedBuffer);
+  if (!isValid) {
+    webhookRejectsTotal.inc({ reason: 'invalid_signature' });
+  }
+  return isValid;
 };
 
 export class WebhookService {
@@ -422,6 +428,7 @@ export class WebhookService {
     });
 
     if (await this.deliveryStore.hasBeenDelivered(deliveryHash)) {
+      webhookRejectsTotal.inc({ reason: 'duplicate' });
       this.log.info('Skipping duplicate webhook (already delivered)', {
         entityId,
         idempotencyKey,
@@ -446,6 +453,7 @@ export class WebhookService {
         if (result.delivered) {
           await this.deliveryStore.markDelivered(deliveryHash);
         } else if (!result.skipped) {
+          webhookRejectsTotal.inc({ reason: 'delivery_failed' });
           await this.enqueueRetry({
             protocol: idempotencyKey.split(':')[0] || 'transaction',
             transactionId: entityId,
@@ -471,6 +479,7 @@ export class WebhookService {
       await this.sleepFn(this.getRetryDelay(attempt));
     }
 
+    webhookRejectsTotal.inc({ reason: 'delivery_failed' });
     await this.enqueueRetry({
       protocol: idempotencyKey.split(':')[0] || 'transaction',
       transactionId: entityId,
@@ -532,6 +541,7 @@ export class WebhookService {
       }
 
       if (!RETRYABLE_STATUS_CODES.has(statusCode) || attempt > config.maxRetries) {
+        webhookRejectsTotal.inc({ reason: 'delivery_failed' });
         this.log.warn('Webhook delivery failed without further retries', { entityId, attempts: attempt, statusCode, idempotencyKey });
         return { result: { delivered: false, attempts: attempt, statusCode, responseBody, error: `Webhook responded with status ${statusCode}` } };
       }
@@ -541,6 +551,7 @@ export class WebhookService {
       clearTimeout(timeout);
       
       if (attempt > config.maxRetries) {
+        webhookRejectsTotal.inc({ reason: 'delivery_failed' });
         this.log.error('Webhook delivery exhausted retries after request error', { entityId, attempts: attempt, error: error instanceof Error ? error.message : String(error), idempotencyKey });
         return { result: { delivered: false, attempts: attempt, error: error instanceof Error ? error.message : 'Unknown webhook error' } };
       }

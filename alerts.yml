@@ -64,3 +64,112 @@ groups:
             {{ $value }} webhook deliveries are sitting in the dead-letter queue.
             Inspect /api/admin/webhooks/dlq and redeliver with
             POST /api/admin/webhooks/retry-failed.
+
+  - name: anchorpoint-abuse-monitoring
+    interval: 30s
+    rules:
+      # RateLimitHitsHigh (#1839): fire when rate-limit rejections exceed 1
+      # per second sustained over 5m. Tune the threshold per route/tenant if
+      # legitimate traffic regularly trips it; a sudden spike usually
+      # indicates scraping, credential stuffing, or a misbehaving client.
+      - alert: RateLimitHitsHigh
+        expr: |
+          sum by (service, team) (rate(rate_limit_hits_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+          service: anchorpoint-backend
+          team: platform
+        annotations:
+          summary: AnchorPoint API rate-limit hits are elevated
+          description: >-
+            Rate-limit rejections are averaging {{ $value | humanize }} per second
+            over the last 5 minutes (threshold: 1/s). Review the abuse monitoring
+            dashboard for the offending routes/clients and adjust limits if the
+            traffic is legitimate.
+
+      # AuthFailuresHigh (#1839): fire when authentication failures exceed
+      # 0.5 per second sustained over 5m, a signal of credential stuffing or
+      # token replay. Raise the threshold if background client retries are
+      # expected; investigate any spike alongside rate-limit hits.
+      - alert: AuthFailuresHigh
+        expr: |
+          sum by (service, team) (rate(auth_failures_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: anchorpoint-backend
+          team: platform
+        annotations:
+          summary: AnchorPoint API authentication failures are elevated
+          description: >-
+            Authentication failures are averaging {{ $value | humanize }} per second
+            over the last 5 minutes (threshold: 0.5/s). Check the abuse monitoring
+            dashboard for affected endpoints and client IPs; consider blocking
+            abusive sources or rotating exposed credentials.
+
+      # Http4xxRateHigh (#1839): fire when 4xx responses exceed 10% of total
+      # HTTP traffic over 5m. Uses the ratio so traffic spikes don't trip it.
+      # Tune upward if clients legitimately generate many 4xx responses.
+      - alert: Http4xxRateHigh
+        expr: |
+          (
+            sum by (service, team) (rate(http_requests_total{status_class="4xx"}[5m]))
+            /
+            clamp_min(sum by (service, team) (rate(http_requests_total[5m])), 1e-9)
+          ) > 0.10
+        for: 5m
+        labels:
+          severity: warning
+          service: anchorpoint-backend
+          team: platform
+        annotations:
+          summary: AnchorPoint API 4xx rate exceeds 10%
+          description: >-
+            More than 10% of HTTP traffic returned 4xx responses over the last
+            5 minutes (current: {{ $value | humanizePercentage }}). This often
+            indicates client bugs, abuse, or a breaking API change; inspect the
+            abuse monitoring dashboard for the top offending routes.
+
+      # Http5xxRateHigh (#1839): fire when 5xx responses exceed 1% of total
+      # HTTP traffic over 5m. Complements HighErrorRate with a lower, earlier
+      # threshold for traffic-classified monitoring; tune if deploys cause
+      # brief spikes.
+      - alert: Http5xxRateHigh
+        expr: |
+          (
+            sum by (service, team) (rate(http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum by (service, team) (rate(http_requests_total[5m])), 1e-9)
+          ) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+          service: anchorpoint-backend
+          team: platform
+        annotations:
+          summary: AnchorPoint API 5xx rate exceeds 1%
+          description: >-
+            More than 1% of HTTP traffic returned 5xx responses over the last
+            5 minutes (current: {{ $value | humanizePercentage }}). Check the
+            abuse monitoring dashboard and recent deploys for the failing routes.
+
+      # WebhookRejectsHigh (#1839): fire when rejected webhook deliveries
+      # exceed 0.2 per second sustained over 5m. Rejects typically indicate
+      # signature verification failures or malformed payloads; tune if
+      # upstream senders are known to retry aggressively.
+      - alert: WebhookRejectsHigh
+        expr: |
+          sum by (service, team) (rate(webhook_rejects_total[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+          service: anchorpoint-backend
+          team: platform
+        annotations:
+          summary: AnchorPoint webhook rejections are elevated
+          description: >-
+            Webhook rejections are averaging {{ $value | humanize }} per second
+            over the last 5 minutes (threshold: 0.2/s). Verify webhook signing
+            secrets and inspect the abuse monitoring dashboard for the rejecting
+            sources.

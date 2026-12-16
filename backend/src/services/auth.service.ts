@@ -7,6 +7,7 @@ import { redis } from '../lib/redis';
 import { revokeToken as blacklistToken, isTokenRevoked } from './jwt-blacklist.service';
 import { getPreviousJwtSecret } from '../lib/jwt-key-state';
 import logger from '../utils/logger';
+import { authFailuresTotal } from '../utils/metrics';
 
 import { traceAsync, traceSync, SpanKind } from '../utils/tracing';
 import configService from './config.service';
@@ -166,6 +167,7 @@ export const verifyToken = async (
       span.setAttribute('auth.token_length', token.length);
 
       if (await isTokenRevoked(redisService, token)) {
+        authFailuresTotal.inc({ reason: 'revoked_token' });
         throw new Error('Token has been revoked');
       }
 
@@ -177,12 +179,25 @@ export const verifyToken = async (
         // window is active. Revocation was already checked above.
         const previousSecret = await getPreviousJwtSecret();
         if (!previousSecret) {
+          authFailuresTotal.inc({
+            reason: primaryError instanceof jwt.TokenExpiredError ? 'expired_token' : 'invalid_token',
+          });
           throw primaryError;
         }
-        decoded = jwt.verify(token, previousSecret);
+        try {
+          decoded = jwt.verify(token, previousSecret);
+        } catch (fallbackError) {
+          authFailuresTotal.inc({
+            reason: fallbackError instanceof jwt.TokenExpiredError ? 'expired_token' : 'invalid_token',
+          });
+          throw fallbackError;
+        }
         span.setAttribute('auth.previous_signing_key_used', true);
       }
-      if (!decoded?.sub) throw new Error('Invalid token payload');
+      if (!decoded?.sub) {
+        authFailuresTotal.inc({ reason: 'invalid_token' });
+        throw new Error('Invalid token payload');
+      }
       span.setAttribute('auth.subject', decoded.sub);
 
       // Return appropriate type based on presence of multi-key fields
@@ -316,6 +331,7 @@ export const rotateRefreshToken = async (
     'auth.rotate_refresh_token',
     async (span) => {
       if (!refreshToken || typeof refreshToken !== 'string') {
+        authFailuresTotal.inc({ reason: 'invalid_refresh_token' });
         throw new Error('Invalid or expired refresh token');
       }
 
@@ -325,6 +341,7 @@ export const rotateRefreshToken = async (
 
       if (!record) {
         span.setAttribute('auth.refresh_valid', false);
+        authFailuresTotal.inc({ reason: 'invalid_refresh_token' });
         throw new Error('Invalid or expired refresh token');
       }
 
@@ -336,12 +353,14 @@ export const rotateRefreshToken = async (
 
       if (family?.revoked) {
         span.setAttribute('auth.family_revoked', true);
+        authFailuresTotal.inc({ reason: 'family_revoked' });
         throw new Error('Session family has been invalidated');
       }
 
       // Reuse detection: token was already rotated
       if (record.status === 'rotated') {
         span.setAttribute('auth.refresh_reuse_detected', true);
+        authFailuresTotal.inc({ reason: 'refresh_reuse' });
         logger.error('SECURITY ALERT: Refresh token reuse detected. Invalidating session family.', {
           alertType: 'REFRESH_TOKEN_REUSE',
           severity: 'critical',
@@ -355,6 +374,7 @@ export const rotateRefreshToken = async (
 
       if (record.expiresAt && Date.now() > record.expiresAt) {
         await redisService.del(tokenKey);
+        authFailuresTotal.inc({ reason: 'expired_refresh_token' });
         throw new Error('Refresh token has expired');
       }
 
@@ -691,11 +711,16 @@ export const verifySep10ChallengeTransaction = (
       if (verification.isValid && isSep10ChallengeExpired(signedTransactionXdr, networkType)) {
         span.setAttribute('auth.verification_valid', false);
         span.setAttribute('auth.challenge_expired', true);
+        authFailuresTotal.inc({ reason: 'expired_challenge' });
         return {
           isValid: false,
           account: verification.account,
           error: SEP10_CHALLENGE_EXPIRED
         };
+      }
+
+      if (!verification.isValid) {
+        authFailuresTotal.inc({ reason: 'invalid_signature' });
       }
 
       span.setAttribute('auth.verification_valid', verification.isValid);
@@ -752,6 +777,7 @@ export const verifySep10ChallengeTransactionMultiSig = async (
 
       if (!basicVerification.isValid || !basicVerification.account) {
         span.setAttribute('auth.multisig_basic_check', false);
+        authFailuresTotal.inc({ reason: 'invalid_signature' });
         return { isValid: false, account: basicVerification.account };
       }
 
@@ -759,6 +785,7 @@ export const verifySep10ChallengeTransactionMultiSig = async (
 
       if (isSep10ChallengeExpired(signedTransactionXdr, networkType)) {
         span.setAttribute('auth.challenge_expired', true);
+        authFailuresTotal.inc({ reason: 'expired_challenge' });
         return { isValid: false, account, error: SEP10_CHALLENGE_EXPIRED };
       }
 
@@ -834,6 +861,9 @@ export const verifySep10ChallengeTransactionMultiSig = async (
         span.setAttribute('auth.total_weight', totalWeight);
         const isValid = totalWeight >= requiredWeight;
         span.setAttribute('auth.multisig_threshold_met', isValid);
+        if (!isValid) {
+          authFailuresTotal.inc({ reason: 'insufficient_threshold' });
+        }
 
         return { isValid, account, totalWeight, requiredWeight };
       } catch (horizonError) {
