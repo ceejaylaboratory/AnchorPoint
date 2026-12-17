@@ -89,3 +89,10 @@ src/bridge/errors*.txt
 # Demo app dependencies
 demo/node_modules/
 demo/dist/
+
+# Dashboard test and storybook artifacts
+dashboard/test-results/
+dashboard/playwright-report/
+dashboard/cypress/videos/
+dashboard/cypress/screenshots/
+dashboard/storybook-static/

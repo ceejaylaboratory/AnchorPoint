@@ -274,6 +274,15 @@ docs: update README with setup instructions
 - Use **functional components** with hooks.
 - Use **Tailwind CSS** for styling.
 - Follow the existing component structure in `src/components/`.
+- Lint and type checks must be clean before a PR is opened; CI runs both and
+  fails on any lint warning (`--max-warnings 0`) or TypeScript diagnostic:
+  ```bash
+  npm run lint -w dashboard
+  npm run typecheck -w dashboard
+  ```
+- Prefer fixing a warning. If one must stay, suppress it on the narrowest scope
+  with `// eslint-disable-next-line <rule>` and a comment stating why —
+  `--report-unused-disable-directives` rejects suppressions that do nothing.
 
 ### UI Components (Storybook)
 

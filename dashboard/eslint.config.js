@@ -20,6 +20,12 @@ export default [
       'node_modules/**',
       'storybook-static/**',
       'coverage/**',
+      // Generated test output: linting it produces warnings nobody can fix and
+      // slows every run (see dashboard/playwright.config.ts).
+      'test-results/**',
+      'playwright-report/**',
+      'cypress/videos/**',
+      'cypress/screenshots/**',
     ],
   },
   {
