@@ -15,6 +15,22 @@ pub enum Error {
     /// Fewer than 2 ledger-sequence observations are stored; TWAP cannot be
     /// calculated without at least two data points.
     InsufficientObservations = 3,
+    /// No primary oracle source has been configured, so no price can be pulled.
+    OracleNotSet = 4,
+    /// No price has ever been recorded for the requested asset.
+    MissingPriceFeed = 5,
+    /// The oracle returned a zero or negative price, which is never a valid
+    /// quote and would corrupt every downstream calculation.
+    NonPositivePrice = 6,
+    /// The oracle answered for a different asset than the one requested.
+    OracleAssetMismatch = 7,
+    /// The oracle reported a timestamp in the future. Such a feed never ages, so
+    /// the staleness guard would be permanently disabled.
+    FutureTimestamp = 8,
+    /// TWAP history does not reach back to the start of the requested window.
+    InsufficientTwapHistory = 9,
+    /// The requested TWAP window is zero, which cannot be averaged.
+    InvalidTwapWindow = 10,
 }
 
 const DEFAULT_TWAP_WINDOW_SECONDS: u64 = 300;
@@ -96,12 +112,13 @@ impl OracleConsumer {
     /// This updates the local storage with fresh data, appends it to the local
     /// observation history used for TWAP calculation, and returns it.
     ///
-    /// The primary oracle is attempted first. If it errors or returns stale data,
-    /// the configured secondary oracle is used as a fallback and a fallback event
-    /// is emitted.
+    /// The primary oracle is attempted first. If it answers with data that fails
+    /// validation, the configured secondary oracle is used as a fallback and a
+    /// fallback event is emitted. When no fallback is configured, the rejection
+    /// reason from the primary source is returned and no state is written.
     ///
-    /// Returns [`Error::OraclePriceStale`] if the oracle-reported timestamp is
-    /// older than the configured `MaxStaleness` threshold.
+    /// Returns [`Error::OraclePriceStale`] when every available source is older than
+    /// the configured `MaxStaleness` threshold.
     pub fn update_price(env: Env, asset: Address) -> Result<PriceData, Error> {
         let max_staleness: u64 = env
             .storage()
@@ -113,16 +130,20 @@ impl OracleConsumer {
             .storage()
             .instance()
             .get(&DataKey::OracleAddress)
-            .expect("oracle not set");
+            .ok_or(Error::OracleNotSet)?;
 
         let price_info = match Self::try_fetch_price(&env, &primary, &asset, max_staleness) {
             Ok(info) => info,
-            Err(_) => {
-                let secondary: Address = env
+            Err(primary_err) => {
+                let Some(secondary) = env
                     .storage()
                     .instance()
-                    .get(&DataKey::SecondaryOracleAddress)
-                    .expect("secondary oracle not set");
+                    .get::<_, Address>(&DataKey::SecondaryOracleAddress)
+                else {
+                    // No fallback: surface the reason the primary was rejected
+                    // instead of storing a price that failed validation.
+                    return Err(primary_err);
+                };
 
                 let info = Self::try_fetch_price(&env, &secondary, &asset, max_staleness)?;
 
@@ -152,8 +173,10 @@ impl OracleConsumer {
 
     /// Fetches and validates a price from a single oracle source.
     ///
-    /// Returns an error if the oracle-reported timestamp is stale so the caller
-    /// can fall back to another source.
+    /// Every answer is checked before it can reach storage: the quote must be for
+    /// the requested asset, strictly positive, not dated in the future, and no
+    /// older than `max_staleness`. A source that fails any check is rejected so the
+    /// caller can fall back to another one.
     fn try_fetch_price(
         env: &Env,
         oracle: &Address,
@@ -166,11 +189,15 @@ impl OracleConsumer {
             (asset.clone(),).into_val(env),
         );
 
-        assert!(
-            price_info.asset == *asset,
-            "oracle returned mismatched asset"
-        );
-        assert!(price_info.price > 0, "oracle returned non-positive price");
+        if price_info.asset != *asset {
+            return Err(Error::OracleAssetMismatch);
+        }
+        if price_info.price <= 0 {
+            return Err(Error::NonPositivePrice);
+        }
+        if price_info.timestamp > env.ledger().timestamp() {
+            return Err(Error::FutureTimestamp);
+        }
 
         Self::assert_not_stale(env, price_info.timestamp, max_staleness)?;
 
@@ -179,12 +206,15 @@ impl OracleConsumer {
 
     /// Retrieves the most recent locally stored spot price for an asset.
     /// Includes a staleness check based on the provided `max_age_seconds`.
+    ///
+    /// Reverts with [`Error::MissingPriceFeed`] when nothing has been recorded and
+    /// with [`Error::OraclePriceStale`] when the stored quote is too old to use.
     pub fn get_latest_price(
         env: Env,
         asset: Address,
         max_age_seconds: u64,
     ) -> Result<i128, Error> {
-        let price_info = Self::get_price_record(&env, asset);
+        let price_info = Self::get_price_record(&env, asset)?;
         Self::assert_not_stale(&env, price_info.timestamp, max_age_seconds)?;
         Ok(price_info.price)
     }
@@ -193,17 +223,21 @@ impl OracleConsumer {
     ///
     /// The calculation uses piecewise-constant pricing between observations and
     /// requires history that reaches at or before the start of the requested
-    /// window to avoid a single fresh update dominating the average.
+    /// window to avoid a single fresh update dominating the average. Observations
+    /// dated after the current ledger are ignored: a future-dated feed would
+    /// otherwise distort the weighting and never age out.
     pub fn get_twap_price(
         env: Env,
         asset: Address,
         lookback_seconds: u64,
         max_age_seconds: u64,
     ) -> Result<i128, Error> {
-        assert!(lookback_seconds > 0, "lookback window must be positive");
+        if lookback_seconds == 0 {
+            return Err(Error::InvalidTwapWindow);
+        }
 
         let current_time = env.ledger().timestamp();
-        let latest = Self::get_price_record(&env, asset.clone());
+        let latest = Self::get_price_record(&env, asset.clone())?;
         Self::assert_not_stale(&env, latest.timestamp, max_age_seconds)?;
 
         let window_start = current_time.saturating_sub(lookback_seconds);
@@ -214,6 +248,9 @@ impl OracleConsumer {
 
         for i in 0..history.len() {
             let observation = history.get(i).unwrap();
+            if observation.timestamp > current_time {
+                continue;
+            }
             let next_timestamp = if i + 1 < history.len() {
                 history.get(i + 1).unwrap().timestamp
             } else {
@@ -247,10 +284,9 @@ impl OracleConsumer {
             }
         }
 
-        assert!(
-            covered,
-            "insufficient price history for requested twap window"
-        );
+        if !covered {
+            return Err(Error::InsufficientTwapHistory);
+        }
 
         Ok(weighted_sum / lookback_seconds as i128)
     }
@@ -365,11 +401,11 @@ impl OracleConsumer {
             .expect("admin not set")
     }
 
-    fn get_price_record(env: &Env, asset: Address) -> PriceData {
+    fn get_price_record(env: &Env, asset: Address) -> Result<PriceData, Error> {
         env.storage()
             .instance()
             .get(&DataKey::PriceRecord(asset))
-            .expect("no price record for asset")
+            .ok_or(Error::MissingPriceFeed)
     }
 
     fn get_price_history(env: &Env, asset: Address) -> Vec<PriceData> {
@@ -408,8 +444,13 @@ impl OracleConsumer {
     /// This function is permissionless — any caller can push a new observation,
     /// which is appropriate because the caller supplies the price that is already
     /// validated upstream (e.g. by fetching from the oracle via `update_price`).
-    pub fn record_price(env: Env, asset: Address, price: i128) {
-        assert!(price > 0, "price must be positive");
+    ///
+    /// A non-positive quote is still rejected: it would drag the average down and,
+    /// if enough of them are pushed, could drive the TWAP to zero.
+    pub fn record_price(env: Env, asset: Address, price: i128) -> Result<(), Error> {
+        if price <= 0 {
+            return Err(Error::NonPositivePrice);
+        }
 
         let current_ledger = env.ledger().sequence();
         let observation = LedgerObservation {
@@ -447,6 +488,8 @@ impl OracleConsumer {
             (symbol_short!("rec_price"),),
             (asset, current_ledger, price),
         );
+
+        Ok(())
     }
 
     /// Return the arithmetic mean price over the last `period_ledgers` ledgers.
@@ -625,12 +668,279 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "price must be positive")]
     fn test_record_price_rejects_non_positive() {
         let env = Env::default();
         let (asset, _admin, client) = setup(&env);
 
         env.ledger().with_mut(|l| l.sequence_number = 100);
-        client.record_price(&asset, &0);
+        assert_eq!(
+            client.try_record_price(&asset, &0),
+            Err(Ok(Error::NonPositivePrice))
+        );
+        assert!(client.get_ledger_observations(&asset).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod consumption_tests {
+    use super::*;
+    use soroban_sdk::{
+        contract, contractimpl,
+        testutils::{Address as _, Ledger},
+        Env,
+    };
+
+    /// Answers with a fresh, correctly-scaled quote for the requested asset.
+    #[contract]
+    struct FreshOracle;
+
+    #[contractimpl]
+    impl FreshOracle {
+        pub fn get_price(env: Env, asset: Address) -> PriceData {
+            PriceData {
+                asset,
+                price: 1_000,
+                timestamp: env.ledger().timestamp(),
+            }
+        }
+    }
+
+    /// Answers with a quote far older than any sane staleness threshold.
+    #[contract]
+    struct StaleOracle;
+
+    #[contractimpl]
+    impl StaleOracle {
+        pub fn get_price(env: Env, asset: Address) -> PriceData {
+            PriceData {
+                asset,
+                price: 1_000,
+                timestamp: env.ledger().timestamp().saturating_sub(100_000),
+            }
+        }
+    }
+
+    /// Answers with a zero price.
+    #[contract]
+    struct ZeroPriceOracle;
+
+    #[contractimpl]
+    impl ZeroPriceOracle {
+        pub fn get_price(env: Env, asset: Address) -> PriceData {
+            PriceData {
+                asset,
+                price: 0,
+                timestamp: env.ledger().timestamp(),
+            }
+        }
+    }
+
+    /// Answers for some other asset than the one requested.
+    #[contract]
+    struct WrongAssetOracle;
+
+    #[contractimpl]
+    impl WrongAssetOracle {
+        pub fn get_price(env: Env, _asset: Address) -> PriceData {
+            PriceData {
+                asset: env.current_contract_address(),
+                price: 1_000,
+                timestamp: env.ledger().timestamp(),
+            }
+        }
+    }
+
+    /// Answers with a timestamp ahead of the current ledger.
+    #[contract]
+    struct FutureTimestampOracle;
+
+    #[contractimpl]
+    impl FutureTimestampOracle {
+        pub fn get_price(env: Env, asset: Address) -> PriceData {
+            PriceData {
+                asset,
+                price: 1_000,
+                timestamp: env.ledger().timestamp() + 1_000,
+            }
+        }
+    }
+
+    /// Soroban test ledgers start at timestamp 0, where a "very old" feed clamps
+    /// to 0 and would read as fresh, so oracle-time tests start from a real clock.
+    fn set_time(env: &Env, timestamp: u64) {
+        env.ledger().with_mut(|l| l.timestamp = timestamp);
+    }
+
+    fn consumer_with_primary(
+        env: &Env,
+        primary: Address,
+    ) -> (Address, Address, OracleConsumerClient<'static>) {
+        let admin = Address::generate(env);
+        let asset = Address::generate(env);
+        let contract_id = env.register(OracleConsumer, ());
+        let client = OracleConsumerClient::new(env, &contract_id);
+        client.initialize(&admin, &primary);
+        (asset, admin, client)
+    }
+
+    #[test]
+    fn test_update_price_accepts_fresh_primary_quote() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let oracle = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, oracle);
+
+        let record = client.update_price(&asset).unwrap();
+
+        assert_eq!(record.price, 1_000);
+        assert_eq!(client.get_latest_price(&asset, &600).unwrap(), 1_000);
+    }
+
+    #[test]
+    fn test_update_price_falls_back_when_primary_is_stale() {
+        let env = Env::default();
+        env.mock_all_auths();
+        set_time(&env, 100_000);
+        let stale = env.register(StaleOracle, ());
+        let fresh = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, stale);
+        client.set_secondary_oracle(&fresh);
+
+        assert_eq!(client.update_price(&asset).unwrap().price, 1_000);
+    }
+
+    #[test]
+    fn test_update_price_rejects_stale_primary_without_fallback() {
+        let env = Env::default();
+        env.mock_all_auths();
+        set_time(&env, 100_000);
+        let stale = env.register(StaleOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, stale);
+
+        assert_eq!(
+            client.try_update_price(&asset),
+            Err(Ok(Error::OraclePriceStale))
+        );
+        // Nothing may be readable when every source was rejected.
+        assert_eq!(
+            client.try_get_latest_price(&asset, &600),
+            Err(Ok(Error::MissingPriceFeed))
+        );
+    }
+
+    #[test]
+    fn test_update_price_rejects_non_positive_price() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let zero = env.register(ZeroPriceOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, zero);
+
+        assert_eq!(
+            client.try_update_price(&asset),
+            Err(Ok(Error::NonPositivePrice))
+        );
+    }
+
+    #[test]
+    fn test_update_price_rejects_mismatched_asset() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let wrong = env.register(WrongAssetOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, wrong);
+
+        assert_eq!(
+            client.try_update_price(&asset),
+            Err(Ok(Error::OracleAssetMismatch))
+        );
+    }
+
+    #[test]
+    fn test_update_price_rejects_future_timestamp() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let future = env.register(FutureTimestampOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, future);
+
+        assert_eq!(
+            client.try_update_price(&asset),
+            Err(Ok(Error::FutureTimestamp))
+        );
+    }
+
+    #[test]
+    fn test_latest_price_rejects_record_older_than_max_age() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let oracle = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, oracle);
+
+        client.update_price(&asset);
+        env.ledger().with_mut(|l| l.timestamp += 700);
+
+        assert_eq!(
+            client.try_get_latest_price(&asset, &600),
+            Err(Ok(Error::OraclePriceStale))
+        );
+        // The same record is still readable under a wider tolerance.
+        assert_eq!(client.get_latest_price(&asset, &3_600).unwrap(), 1_000);
+    }
+
+    #[test]
+    fn test_get_price_without_history_reverts() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let oracle = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, oracle);
+
+        assert_eq!(
+            client.try_get_price(&asset),
+            Err(Ok(Error::MissingPriceFeed))
+        );
+    }
+
+    #[test]
+    fn test_get_twap_price_requires_history_covering_window() {
+        let env = Env::default();
+        env.mock_all_auths();
+        set_time(&env, 100_000);
+        let oracle = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, oracle);
+
+        // A single observation taken now does not reach back to the window start.
+        client.update_price(&asset);
+
+        assert_eq!(
+            client.try_get_twap_price(&asset, &300, &600),
+            Err(Ok(Error::InsufficientTwapHistory))
+        );
+    }
+
+    #[test]
+    fn test_get_twap_price_rejects_zero_window() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let oracle = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, oracle);
+        client.update_price(&asset);
+
+        assert_eq!(
+            client.try_get_twap_price(&asset, &0, &600),
+            Err(Ok(Error::InvalidTwapWindow))
+        );
+    }
+
+    #[test]
+    fn test_get_twap_price_average_over_covered_window() {
+        let env = Env::default();
+        env.mock_all_auths();
+        set_time(&env, 100_000);
+        let oracle = env.register(FreshOracle, ());
+        let (asset, _admin, client) = consumer_with_primary(&env, oracle);
+
+        client.update_price(&asset);
+        env.ledger().with_mut(|l| l.timestamp += 600);
+
+        // Window 300–600 is covered by the observation taken at t=0.
+        assert_eq!(client.get_twap_price(&asset, &300, &600).unwrap(), 1_000);
     }
 }
