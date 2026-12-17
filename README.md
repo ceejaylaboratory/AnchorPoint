@@ -15,6 +15,7 @@ AnchorPoint is a premium, developer-first dashboard template designed for Stella
 
 ## Security
 
+- [Contract Deployment, Upgrade and Admin Runbook](docs/CONTRACT_DEPLOYMENT_RUNBOOK.md) — building, testing, deploying, initializing, upgrading and rolling back the Soroban contracts, with network config, admin keys and multisig.
 - [Key Management](docs/KEY_MANAGEMENT.md) — Stellar key types (signing, distribution, admin, contract admin), storage, access control, and rotation drills.
 - [KYC Encryption](docs/KYC_ENCRYPTION.md) — how customer PII is encrypted at rest and in transit.
 
