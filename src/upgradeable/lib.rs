@@ -18,6 +18,11 @@ enum DataKey {
     Approval(Address),
     /// Persisted schema version — checked for compatibility before each upgrade.
     StorageVersion,
+    /// WASM hash installed by the most recent executed upgrade.
+    InstalledWasmHash,
+    /// WASM hash that was active before the most recent executed upgrade.
+    /// Kept so a bad build can be abandoned without losing the known-good hash.
+    PreviousWasmHash,
 }
 
 /// Upgrade proposal structure.
@@ -119,6 +124,23 @@ impl UpgradeableContract {
             .unwrap_or(1)
     }
 
+    /// Rejects a WASM hash that cannot be a real upgrade target: the all-zero
+    /// sentinel (no such build exists) and the hash that is already installed
+    /// (the swap would be a no-op that still burns the proposal's approvals).
+    ///
+    /// # Panics
+    /// Panics if `wasm_hash` is zero or equal to the installed hash.
+    fn validate_wasm_hash(env: &Env, wasm_hash: &BytesN<32>) {
+        if *wasm_hash == BytesN::from_array(env, &[0u8; 32]) {
+            panic!("invalid wasm hash: the zero hash is not a deployable build");
+        }
+        let installed: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::InstalledWasmHash);
+        if installed.as_ref() == Some(wasm_hash) {
+            panic!("invalid wasm hash: this build is already installed");
+        }
+    }
+
     /// Proposes an upgrade to a new WASM binary.
     ///
     /// Any administrator can call this function to propose an upgrade.
@@ -133,7 +155,8 @@ impl UpgradeableContract {
     ///                              a successful migration (0 = no update).
     ///
     /// # Panics
-    /// Panics if the caller is not an administrator or if there's already a pending proposal.
+    /// Panics if the caller is not an administrator, if the WASM hash is zero or
+    /// already installed, or if there's already a pending proposal.
     pub fn propose_upgrade(
         env: Env,
         admin: Address,
@@ -152,6 +175,10 @@ impl UpgradeableContract {
         if !admin_list.iter().any(|a| a == admin) {
             panic!("caller is not an administrator");
         }
+
+        // The proposal is the only route that reaches the deployer, so the hash
+        // is validated before any state is written, and again at execution.
+        Self::validate_wasm_hash(&env, &new_wasm_hash);
 
         // Check if there's already a pending proposal
         if env.storage().instance().has(&DataKey::UpgradeProposal) {
@@ -268,7 +295,10 @@ impl UpgradeableContract {
     ///    the current schema version matches.  If not, panic — the upgrade is
     ///    aborted and the proposal remains in the pending (un-executed) state
     ///    so administrators can cancel and re-propose with the correct version.
-    /// 3. After the WASM swap, invoke `migrate_schema` if the new WASM
+    /// 3. Re-validate the WASM hash so a proposal that was accepted before the
+    ///    build changed cannot install a zero or already-running hash, then
+    ///    record the hash it replaces as the rollback target.
+    /// 4. After the WASM swap, invoke `migrate_schema` if the new WASM
     ///    declares a schema version bump (`new_schema_version > current`).
     ///    On success, update `StorageVersion`; on failure, the WASM swap has
     ///    already occurred but the version is left unchanged so the issue is
@@ -311,12 +341,18 @@ impl UpgradeableContract {
         let wasm_hash = proposal.wasm_hash.clone();
         let new_schema_version = proposal.new_schema_version;
 
+        // The approvals may have been collected long after the proposal was
+        // written, so the hash is validated again immediately before the swap.
+        Self::validate_wasm_hash(&env, &wasm_hash);
+        let previous_hash: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::InstalledWasmHash);
+
         // Increment the contract version counter.
         let current_version: u32 = env.storage().instance().get(&DataKey::Version).unwrap_or(1);
-        env.storage().instance().set(
-            &DataKey::Version,
-            &current_version.checked_add(1).expect("version overflow"),
-        );
+        let new_version = current_version
+            .checked_add(1)
+            .expect("version overflow");
+        env.storage().instance().set(&DataKey::Version, &new_version);
 
         // Mark proposal as executed
         let mut executed_proposal = proposal;
@@ -328,6 +364,16 @@ impl UpgradeableContract {
         // Perform the WASM upgrade — this replaces the running code.
         env.deployer()
             .update_current_contract_wasm(wasm_hash.clone());
+
+        // Rollback metadata: remember the build that was active so the
+        // multi-sig can abandon a bad upgrade by re-proposing the known hash.
+        match previous_hash.clone() {
+            Some(old) => env.storage().instance().set(&DataKey::PreviousWasmHash, &old),
+            None => env.storage().instance().remove(&DataKey::PreviousWasmHash),
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::InstalledWasmHash, &wasm_hash);
 
         // ── Schema migration ──────────────────────────────────────────────────
         // If the new WASM declares a higher schema version, attempt to run the
@@ -370,7 +416,7 @@ impl UpgradeableContract {
                 soroban_sdk::symbol_short!("upgrade"),
                 soroban_sdk::symbol_short!("executed"),
             ),
-            (wasm_hash, current_version + 1),
+            (current_version, new_version, previous_hash, wasm_hash),
         );
     }
 
@@ -539,6 +585,18 @@ impl UpgradeableContract {
         env.storage().instance().get(&DataKey::UpgradeProposal)
     }
 
+    /// Returns the WASM hash installed by the most recent executed upgrade, or
+    /// None while the original build is still running.
+    pub fn get_installed_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::InstalledWasmHash)
+    }
+
+    /// Returns the WASM hash that the last executed upgrade replaced, which is
+    /// the build a follow-up proposal can roll back to.
+    pub fn get_previous_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::PreviousWasmHash)
+    }
+
     /// Returns whether an administrator has approved the current proposal.
     pub fn has_approved(env: Env, admin: Address) -> bool {
         env.storage()
@@ -664,7 +722,7 @@ mod test {
     fn test_propose_upgrade_stores_schema_versions() {
         let (env, client, admin_list) = setup_contract();
 
-        let wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let wasm_hash = BytesN::from_array(&env, &[3u8; 32]);
         client.propose_upgrade(
             &admin_list.get(0).unwrap(),
             &wasm_hash,
@@ -710,10 +768,10 @@ mod test {
         // in the test environment because there is no real WASM, but the
         // schema check itself must NOT panic before that point).
         // We verify the check is skipped by catching the expected lower-level
-        // panic that comes from the deployer call with an all-zeros hash.
+        // panic that comes from the deployer call with an arbitrary hash.
         let (env, client, admin_list) = setup_contract();
 
-        let wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let wasm_hash = BytesN::from_array(&env, &[4u8; 32]);
         client.propose_upgrade(
             &admin_list.get(0).unwrap(),
             &wasm_hash,
@@ -776,5 +834,89 @@ mod test {
                 "Guard incorrectly rejected matching schema version: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_propose_upgrade_requires_caller_auth() {
+        let (env, client, admin_list) = setup_contract();
+        env.mock_auths(&[]);
+        assert!(client
+            .try_propose_upgrade(
+                &admin_list.get(0).unwrap(),
+                &BytesN::from_array(&env, &[5u8; 32]),
+                &0u32,
+                &0u32,
+            )
+            .is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not an administrator")]
+    fn test_propose_upgrade_rejects_a_non_admin() {
+        let (env, client, _admin_list) = setup_contract();
+        let stranger = Address::generate(&env);
+        client.propose_upgrade(
+            &stranger,
+            &BytesN::from_array(&env, &[5u8; 32]),
+            &0u32,
+            &0u32,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid wasm hash: the zero hash")]
+    fn test_propose_upgrade_rejects_the_zero_hash() {
+        let (env, client, admin_list) = setup_contract();
+        client.propose_upgrade(
+            &admin_list.get(0).unwrap(),
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &0u32,
+            &0u32,
+        );
+    }
+
+    /// A proposal that names the build already running would burn its approvals
+    /// without changing anything, so it is refused before it is stored.
+    #[test]
+    #[should_panic(expected = "invalid wasm hash: this build is already installed")]
+    fn test_propose_upgrade_rejects_the_installed_hash() {
+        let (env, client, admin_list) = setup_contract();
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::InstalledWasmHash, &hash);
+        });
+        client.propose_upgrade(&admin_list.get(0).unwrap(), &hash, &0u32, &0u32);
+    }
+
+    /// Approvals can arrive long after the proposal was written, so the hash is
+    /// validated again at execution.  A rejected execution must leave the
+    /// proposal pending and the version untouched instead of half-upgrading.
+    #[test]
+    fn test_execute_upgrade_revalidates_the_hash() {
+        let (env, client, admin_list) = setup_contract();
+        let hash = BytesN::from_array(&env, &[6u8; 32]);
+        client.propose_upgrade(&admin_list.get(0).unwrap(), &hash, &1u32, &0u32);
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::InstalledWasmHash, &hash);
+        });
+
+        assert!(client
+            .try_approve_upgrade(&admin_list.get(1).unwrap())
+            .is_ok());
+        assert!(client
+            .try_approve_upgrade(&admin_list.get(2).unwrap())
+            .is_err());
+
+        assert_eq!(client.version(), 1);
+        assert_eq!(client.get_installed_wasm_hash(), Some(hash));
+        assert_eq!(client.get_previous_wasm_hash(), None);
+        let proposal = client
+            .get_upgrade_proposal()
+            .expect("proposal survives the aborted execution");
+        assert!(!proposal.executed);
     }
 }
