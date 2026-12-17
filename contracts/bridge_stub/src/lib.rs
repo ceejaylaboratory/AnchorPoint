@@ -274,6 +274,10 @@ impl BridgeStub {
         env.storage()
             .instance()
             .set(&DataKey::RelayerKey, &new_relayer_key);
+        env.events().publish(
+            (symbol_short!("br_relay"), admin),
+            (new_relayer, new_relayer_key),
+        );
     }
 
     /// Returns the hash a relayer must sign to mint `amount` to `recipient` on
@@ -797,6 +801,31 @@ mod tests {
 
         bridge_client.unpause(&admin);
         assert!(!bridge_client.is_paused());
+    }
+
+    #[test]
+    fn test_set_relayer_emits_event() {
+        use soroban_sdk::{testutils::Events, vec, IntoVal};
+
+        let (env, bridge_client, admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let new_relayer = Address::generate(&env);
+        let new_key = BytesN::from_array(&env, &[9u8; 32]);
+
+        bridge_client.set_relayer(&admin, &new_relayer, &new_key);
+
+        let events = env.events().all();
+        let last = events.get(events.len() - 1).unwrap();
+        assert_eq!(
+            vec![&env, last],
+            vec![
+                &env,
+                (
+                    bridge_client.address.clone(),
+                    (symbol_short!("br_relay"), admin.clone()).into_val(&env),
+                    (new_relayer.clone(), new_key.clone()).into_val(&env),
+                ),
+            ]
+        );
     }
 
     #[test]

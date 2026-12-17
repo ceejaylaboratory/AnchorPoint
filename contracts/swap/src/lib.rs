@@ -504,6 +504,9 @@ impl MultiAssetSwap {
         env.storage()
             .instance()
             .set(&DataKey::TickSqrtPrice(tick_index), &sqrt_price_x96);
+
+        env.events()
+            .publish((symbol_short!("tick_init"),), (tick_index, sqrt_price_x96));
     }
 
     /// Return the canonical sqrt price for an initialized tick.
@@ -1399,6 +1402,32 @@ mod tests {
         client.initialize_tick(&tick, &sqrt_price);
 
         assert_eq!(client.get_tick_sqrt_price(&tick), sqrt_price);
+    }
+
+    #[test]
+    fn test_initialize_tick_emits_event() {
+        use soroban_sdk::{testutils::Events, vec, IntoVal};
+
+        let (env, contract_id, _admin, _alice, _token_a, _token_b) = setup();
+        let client = MultiAssetSwapClient::new(&env, &contract_id);
+        let tick = 120;
+        let sqrt_price = MultiAssetSwap::tick_to_sqrt_price_x96(tick);
+
+        client.initialize_tick(&tick, &sqrt_price);
+
+        let events = env.events().all();
+        let last = events.get(events.len() - 1).unwrap();
+        assert_eq!(
+            vec![&env, last],
+            vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    (symbol_short!("tick_init"),).into_val(&env),
+                    (tick, sqrt_price).into_val(&env),
+                ),
+            ]
+        );
     }
 
     #[test]
