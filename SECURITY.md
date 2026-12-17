@@ -7,7 +7,9 @@ published, receive fixes only for the latest minor line.
 
 ## Reporting a vulnerability
 
-Please do not open a public GitHub issue for a suspected vulnerability.
+Please do not open a public GitHub issue for a suspected vulnerability. The
+security issue template in `.github/ISSUE_TEMPLATE` routes reporters to the
+private channel below rather than to public issues.
 
 1. Open a private report with [GitHub Security Advisories](https://github.com/ceejaylaboratory/AnchorPoint/security/advisories/new).
 2. Include the affected component (dashboard, backend, contracts, or infra), steps to reproduce, and impact.
@@ -64,3 +66,28 @@ Every exception must include, in the same commit or pull request:
 3. A follow-up issue link and an intended review/expiry date.
 
 Exceptions without a tracking issue or review date will be rejected in review.
+
+## Dependency update policy
+
+Dependency updates are automated with Dependabot (see `.github/dependabot.yml`).
+
+- **Security updates are prioritized.** Dependabot security updates and
+  Critical/High advisories are triaged promptly and treated as urgent work,
+  ahead of routine dependency bumps. Critical advisories should be patched or
+  mitigated as soon as a fixed release is available.
+- **Safe patch updates may be auto-merged.** Patch-level updates that pass all
+  required CI checks (including the `npm audit` and Trivy gates above) and
+  touch no security-sensitive paths may be auto-merged.
+- **Major and minor updates require maintainer review.** These are grouped by
+  ecosystem and scheduled on a regular cadence; they are never auto-merged.
+- **Security-sensitive updates always require review.** Any update touching
+  auth, key management, contracts, or infrastructure paths requires review by
+  the owners listed in `.github/CODEOWNERS`, regardless of semver level.
+
+## Review requirements for security-sensitive paths
+
+Paths covering authentication, key management, smart contracts, and
+infrastructure are protected by `.github/CODEOWNERS`. Changes to these paths
+require approval from the listed code owners before merge, and security
+reviewers should be involved for any change that alters trust boundaries,
+secret handling, or deployment configuration.

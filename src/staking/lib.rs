@@ -13,6 +13,7 @@ pub mod snapshot;
 #[repr(u32)]
 pub enum Error {
     CalculationOverflow = 1,
+    ContractPaused = 2,
 }
 
 #[contracttype]
@@ -29,6 +30,7 @@ pub enum DataKey {
     TotalStaked,    // Total tokens staked across every user
     EmissionParams, // EmissionParams, dynamic APR scaling configuration
     PenaltyRecipient,
+    Paused, // bool, emergency circuit breaker
 }
 
 #[contracttype]
@@ -255,7 +257,42 @@ impl StakingContract {
             .publish((symbol_short!("pen_pool"), admin), penalty_pool);
     }
 
-    pub fn stake(env: Env, user: Address, amount: i128, tier_index: u32) -> Result<(), Error> {
+    /// Whether the contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Admin-only emergency pause. Blocks value-moving operations.
+    pub fn pause(env: Env) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events()
+            .publish((symbol_short!("paused"), admin.clone()), true);
+        env.events()
+            .publish((symbol_short!("staking"), symbol_short!("pause")), admin);
+    }
+
+    /// Admin-only unpause.
+    pub fn unpause(env: Env) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events()
+            .publish((symbol_short!("paused"), admin.clone()), false);
+        env.events()
+            .publish((symbol_short!("staking"), symbol_short!("unpause")), admin);
+    }
+
+    /// Rejects the call when the contract is paused, either locally or via the
+    /// shared security registry.
+    fn require_not_paused(env: &Env) -> Result<(), Error> {
+        if Self::is_paused(env.clone()) {
+            return Err(Error::ContractPaused);
+        }
         if let Some(registry) = env
             .storage()
             .instance()
@@ -263,13 +300,18 @@ impl StakingContract {
         {
             let is_paused: bool = env.invoke_contract(
                 &registry,
-                &soroban_sdk::Symbol::new(&env, "is_paused"),
-                soroban_sdk::vec![&env],
+                &soroban_sdk::Symbol::new(env, "is_paused"),
+                soroban_sdk::vec![env],
             );
             if is_paused {
-                panic!("contract is paused");
+                return Err(Error::ContractPaused);
             }
         }
+        Ok(())
+    }
+
+    pub fn stake(env: Env, user: Address, amount: i128, tier_index: u32) -> Result<(), Error> {
+        Self::require_not_paused(&env)?;
 
         user.require_auth();
         assert!(amount > 0, "amount must be positive");
@@ -335,20 +377,7 @@ impl StakingContract {
     }
 
     pub fn withdraw(env: Env, user: Address) -> Result<(), Error> {
-        if let Some(registry) = env
-            .storage()
-            .instance()
-            .get::<_, soroban_sdk::Address>(&soroban_sdk::symbol_short!("sec_reg"))
-        {
-            let is_paused: bool = env.invoke_contract(
-                &registry,
-                &soroban_sdk::Symbol::new(&env, "is_paused"),
-                soroban_sdk::vec![&env],
-            );
-            if is_paused {
-                panic!("contract is paused");
-            }
-        }
+        Self::require_not_paused(&env)?;
 
         user.require_auth();
         let info = Self::get_stake_info(env.clone(), user.clone());
@@ -413,20 +442,7 @@ impl StakingContract {
     }
 
     pub fn claim_rewards(env: Env, user: Address) -> Result<(), Error> {
-        if let Some(registry) = env
-            .storage()
-            .instance()
-            .get::<_, soroban_sdk::Address>(&soroban_sdk::symbol_short!("sec_reg"))
-        {
-            let is_paused: bool = env.invoke_contract(
-                &registry,
-                &soroban_sdk::Symbol::new(&env, "is_paused"),
-                soroban_sdk::vec![&env],
-            );
-            if is_paused {
-                panic!("contract is paused");
-            }
-        }
+        Self::require_not_paused(&env)?;
 
         user.require_auth();
         let mut info = Self::get_stake_info(env.clone(), user.clone());
@@ -845,7 +861,7 @@ mod tests {
         env.ledger().set_sequence_number(1_000 + lock_ledgers);
         assert!(client.is_stake_unlocked(&user));
 
-        client.withdraw(&user);
+        let _ = client.withdraw(&user);
         assert_eq!(token_client.balance(&recipient), 0);
         assert!(token_client.balance(&user) >= 10_000);
     }
@@ -861,7 +877,7 @@ mod tests {
         client.set_penalty_recipient(&recipient);
         client.stake(&user, &1_000, &0);
         // Withdraw immediately (before lock_end): 10% penalty on 1000 = 100.
-        client.withdraw(&user);
+        let _ = client.withdraw(&user);
 
         assert_eq!(token_client.balance(&user), 9_900);
         assert_eq!(token_client.balance(&recipient), 100);
@@ -882,7 +898,7 @@ mod tests {
         env.ledger()
             .set_sequence_number(env.ledger().sequence() + 40 * 24 * 3600 / 5);
 
-        client.withdraw(&user);
+        let _ = client.withdraw(&user);
 
         // Pool is effectively empty -> emissions at the 2x max threshold.
         let seconds = (40 * 24 * 3600) as i128;
@@ -908,7 +924,7 @@ mod tests {
         assert_eq!(rewards, 1_900_000);
         assert_eq!(client.pending_rewards(&user), rewards);
 
-        client.claim_rewards(&user);
+        let _ = client.claim_rewards(&user);
         assert_eq!(token_client.balance(&user), 10_000_000 + rewards);
         let info = client.get_stake_info(&user);
         assert_eq!(info.amount, 10_000_000);
@@ -916,7 +932,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "contract is paused")]
     fn test_pause_functionality() {
         let (env, client, _admin, _token_id) = setup();
         let user = Address::generate(&env);
@@ -927,7 +942,67 @@ mod tests {
 
         client.set_security_registry(&registry_id);
 
+        assert_eq!(
+            client.try_stake(&user, &100, &0),
+            Err(Ok(Error::ContractPaused))
+        );
+    }
+
+    #[test]
+    fn test_pause_blocks_sensitive_operations() {
+        let (env, client, _admin, token_id) = setup();
+        let user = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        mint(&env, &token_id, &user, 10_000);
+        client.set_penalty_recipient(&recipient);
+        client.set_penalty_pool(&recipient);
+
+        client.stake(&user, &1_000, &0);
+        env.ledger().set_timestamp(START_TIME + 1_000);
+
+        client.pause();
+        assert!(client.is_paused());
+
+        assert_eq!(
+            client.try_stake(&user, &100, &0),
+            Err(Ok(Error::ContractPaused))
+        );
+        assert_eq!(
+            client.try_withdraw(&user),
+            Err(Ok(Error::ContractPaused))
+        );
+        assert_eq!(
+            client.try_claim_rewards(&user),
+            Err(Ok(Error::ContractPaused))
+        );
+
+        // Emergency exit stays available while paused.
+        client.emergency_withdraw(&user);
+        assert_eq!(client.get_stake_info(&user).amount, 0);
+
+        client.unpause();
+        assert!(!client.is_paused());
+
         client.stake(&user, &100, &0);
+        assert_eq!(client.get_stake_info(&user).amount, 100);
+    }
+
+    #[test]
+    fn test_pause_requires_admin_auth() {
+        let env = Env::default();
+        let id = env.register(StakingContract, ());
+        let client = StakingContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        client.initialize(&admin, &token_id, &BASE_RATE, &1000);
+
+        // No auth mocked: pause/unpause must fail.
+        assert!(client.try_pause().is_err());
+        assert!(client.try_unpause().is_err());
+        assert!(!client.is_paused());
     }
 
     #[test]
@@ -944,7 +1019,7 @@ mod tests {
     fn test_stake_zero_panics() {
         let (env, client, _admin, _token_id) = setup();
         let user = Address::generate(&env);
-        client.stake(&user, &0, &0);
+        let _ = client.stake(&user, &0, &0);
     }
 
     #[test]
@@ -952,7 +1027,7 @@ mod tests {
     fn test_withdraw_nothing_panics() {
         let (env, client, _admin, _token_id) = setup();
         let user = Address::generate(&env);
-        client.withdraw(&user);
+        let _ = client.withdraw(&user);
     }
 
     #[test]
@@ -962,7 +1037,7 @@ mod tests {
         let user = Address::generate(&env);
         mint(&env, &token_id, &user, 1_000);
         client.stake(&user, &1_000, &0);
-        client.claim_rewards(&user);
+        let _ = client.claim_rewards(&user);
     }
 
     // ---- dynamic APR scaling -------------------------------------------------
@@ -1125,10 +1200,10 @@ mod tests {
         client.stake(&a, &500, &0);
         assert_eq!(client.total_staked(), 6_000);
 
-        client.withdraw(&a);
+        let _ = client.withdraw(&a);
         assert_eq!(client.total_staked(), 1_500);
 
-        client.withdraw(&b);
+        let _ = client.withdraw(&b);
         assert_eq!(client.total_staked(), 0);
     }
 
@@ -1253,7 +1328,7 @@ mod tests {
             .set_sequence_number(env.ledger().sequence() + 3600 / 5);
         stellar_asset_client.mint(&client.address, &800);
 
-        client.withdraw(&user);
+        let _ = client.withdraw(&user);
 
         // Full principal + rewards (1000 * 1000 * 3600 * 100 * 20_000 / 10^13 = 720)
         assert_eq!(token_client.balance(&user), 9000 + 1000 + 720);

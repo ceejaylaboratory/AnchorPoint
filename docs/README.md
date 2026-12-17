@@ -11,6 +11,8 @@ This directory contains operational, security, deployment, and quality documenta
 ## Files
 
 - [`PRODUCTION_READINESS.md`](./PRODUCTION_READINESS.md) contains the production launch checklist, environment contract, security gates, monitoring setup, and incident response procedures.
+- [`SLO.md`](./SLO.md) defines production service level objectives (availability, latency, transaction success, queue lag) and maps alerts to those SLOs.
+- [`INCIDENT_RESPONSE_RUNBOOK.md`](./INCIDENT_RESPONSE_RUNBOOK.md) documents severity levels, escalation paths, and communication procedures for production incidents.
 - [`TESTNET_DEPLOYMENT_ARCHITECTURE.md`](./TESTNET_DEPLOYMENT_ARCHITECTURE.md) describes the existing testnet service topology and request flow.
 - [`security-audit.md`](./security-audit.md) documents the contract security audit process.
 - [`TRACING_README.md`](./TRACING_README.md) documents tracing configuration and validation.
@@ -18,11 +20,22 @@ This directory contains operational, security, deployment, and quality documenta
 - [`SSE_WEBSOCKET_CLEANUP.md`](./SSE_WEBSOCKET_CLEANUP.md) documents SSE/Socket.IO disconnect cleanup and connection gauges.
 - [`DATABASE_POOL_RECOVERY.md`](./DATABASE_POOL_RECOVERY.md) documents Prisma keepalive settings, health probes, and automatic reconnects.
 
+## Key Management
+
+- [`KEY_MANAGEMENT.md`](./KEY_MANAGEMENT.md) documents Stellar key types (signing, distribution, admin, contract admin), storage, access controls, and rotation procedures.
+- [`KEY_ROTATION_DRILLS.md`](./KEY_ROTATION_DRILLS.md) provides the rotation drill checklist and references to the rotation scripts.
+
 ## Logic Tracking
 
 To find the production launch sequence visit [PRODUCTION_READINESS.md](./PRODUCTION_READINESS.md).
 
 To find the contract security audit process visit [security-audit.md](./security-audit.md).
+
+To find production SLO targets and alert mappings visit [SLO.md](./SLO.md).
+
+To find incident severity levels, escalation, and communications visit [INCIDENT_RESPONSE_RUNBOOK.md](./INCIDENT_RESPONSE_RUNBOOK.md).
+
+To find Stellar key storage, access, and rotation guidance visit [KEY_MANAGEMENT.md](./KEY_MANAGEMENT.md) and [KEY_ROTATION_DRILLS.md](./KEY_ROTATION_DRILLS.md).
 
 ## Component and Connection References
 

@@ -1,6 +1,7 @@
 import cron, { ScheduledTask } from 'node-cron';
 import { uploadStore } from '../services/upload-store.service';
 import { storageProvider } from '../services/storage-provider.service';
+import { isSafeStorageKey } from '../services/storage-key.service';
 import prisma from '../lib/prisma';
 import { pingHeartbeat } from '../lib/heartbeat';
 import logger from '../utils/logger';
@@ -78,6 +79,17 @@ export class UploadExpiryScheduler {
     let deleted = 0;
     for (const record of records) {
       try {
+        // Never act on keys that were not generated server-side (guards against
+        // legacy or tampered records containing client-supplied paths).
+        if (!record.key || !isSafeStorageKey(record.key)) {
+          logger.warn('Skipping upload record with unsafe storage key', { id: record.id });
+          await (prisma as any).uploadRecord.update({
+            where: { id: record.id },
+            data: { status: 'EXPIRED_DELETED' },
+          });
+          continue;
+        }
+
         await storageProvider.deleteObject(record.key);
         await (prisma as any).uploadRecord.update({
           where: { id: record.id },
@@ -85,7 +97,7 @@ export class UploadExpiryScheduler {
         });
         deleted++;
       } catch (error) {
-        logger.error('Failed to expire upload record', { id: record.id, key: record.key, error });
+        logger.error('Failed to expire upload record', { id: record.id, error });
       }
     }
 
@@ -122,9 +134,13 @@ export class UploadExpiryScheduler {
 
         for (const upload of uploads) {
           try {
+            if (!upload.key || !isSafeStorageKey(upload.key)) {
+              logger.warn('Skipping KYC document with unsafe storage key', { customerId: customer.id });
+              continue;
+            }
             await storageProvider.deleteObject(upload.key);
           } catch (err) {
-            logger.warn('Failed to delete KYC document', { key: upload.key, error: err });
+            logger.warn('Failed to delete KYC document', { customerId: customer.id, error: err });
           }
         }
 

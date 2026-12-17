@@ -162,6 +162,9 @@ const envSchema = z.object({
     .default('100')
     .transform((val: string) => parseInt(val, 10))
     .pipe(z.number().int().min(0).max(10000)),
+  // Secret values are never documented with example literals. Inject them via
+  // your secret manager (AWS Secrets Manager / Vault / KMS-encrypted env) and
+  // reference them by name only. See docs/KEY_MANAGEMENT.md.
   STELLAR_FEE_BUMP_SECRET: z.string().optional(),
   STELLAR_DISTRIBUTION_SECRET: z.string().optional(),
   STELLAR_BASE_FEE: z.string().default('100'),
@@ -188,6 +191,9 @@ const envSchema = z.object({
   VAULT_TOKEN: z.string().optional(),
   VAULT_TRANSIT_PATH: z.string().optional(),
   SIGNING_KEY: z.string().optional(),
+  // Contract admin key (Soroban contract administration). Injected by name
+  // only; never commit a literal value. See docs/KEY_MANAGEMENT.md.
+  CONTRACT_ADMIN_SECRET: z.string().optional(),
   ENABLE_KEY_ROTATION_WORKER: z.enum(['true', 'false']).default('false'),
   KEY_ROTATION_WORKER_CRON: z.string().default('0 0 1 * *'),
   // How long tokens signed by the previous JWT key remain valid (#1580).
@@ -219,7 +225,9 @@ const envSchema = z.object({
     .transform((val) => parseInt(val, 10))
     .pipe(z.number().int().min(5).max(60)),
   ANCHOR_PUBLIC_KEY: z.string().optional(), // For SEP-10 challenges
-  ANCHOR_SECRET_KEY: z.string().optional(), // For SEP-10 challenges
+  // SEP-10 signing secret. Injected by name only (secret manager / KMS-encrypted
+  // env); never commit a literal value. See docs/KEY_MANAGEMENT.md.
+  ANCHOR_SECRET_KEY: z.string().optional(),
   REGISTRY_CONTRACT_ID: z.string().optional(), // Registry contract address
   // SEP-40 oracle (price feed) contract address consumed by the price feed
   // subscription manager.
@@ -295,6 +303,31 @@ const envSchema = z.object({
       path: ['KMS_KEY_ID'],
     });
   }
+  // Reject plaintext Stellar secret keys outside development. Stellar secret
+  // seeds are StrKey-encoded with the `S` prefix and are 56 characters long.
+  // Production deployments must supply KMS/Vault-encrypted values (or values
+  // hydrated at startup) rather than raw seeds in the environment.
+  const STELLAR_SECRET_KEYS = [
+    'ANCHOR_SECRET_KEY',
+    'STELLAR_DISTRIBUTION_SECRET',
+    'STELLAR_FEE_BUMP_SECRET',
+    'RELAYER_SECRET_KEY',
+    'SIGNING_KEY',
+    'CONTRACT_ADMIN_SECRET',
+  ] as const;
+  const STELLAR_SECRET_PATTERN = /^S[A-Z2-7]{55}$/;
+  if (data.NODE_ENV !== 'development') {
+    for (const key of STELLAR_SECRET_KEYS) {
+      const value = (data as Record<string, unknown>)[key];
+      if (typeof value === 'string' && STELLAR_SECRET_PATTERN.test(value.trim())) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${key} must not contain a plaintext Stellar secret key outside development; use KMS/Vault-managed secrets`,
+          path: [key],
+        });
+      }
+    }
+  }
   if (
     !validateSep38QuotesCacheConfig({
       indicativeQuoteExpirationSeconds: data.SEP38_INDICATIVE_QUOTE_EXPIRATION_SECONDS,
@@ -338,6 +371,7 @@ const SENSITIVE_CONFIG_KEYS = [
   'WEBHOOK_SECRET',
   'HORIZON_WEBHOOK_SECRET',
   'SIGNING_KEY',
+  'CONTRACT_ADMIN_SECRET',
 ] as const;
 
 /**

@@ -37,6 +37,10 @@ export class MetricsService {
   private authFailuresTotal: Counter<string>;
   private abuseHttpRequestsTotal: Counter<string>;
   private webhookRejectsTotal: Counter<string>;
+  private queueLagSeconds: Gauge<string>;
+  private queueLagObservations: Histogram<string>;
+  private sloAvailabilityRatio: Gauge<string>;
+  private sloTransactionSuccessRatio: Gauge<string>;
 
   constructor() {
     this.registry = new promClient.Registry();
@@ -51,25 +55,28 @@ export class MetricsService {
     promClient.collectDefaultMetrics({ register: this.registry });
 
     // Custom counter for total requests
+    // SLO: API availability (SLO-1) — success ratio derived from 5xx vs total requests.
     this.requestCounter = new promClient.Counter({
       name: 'anchorpoint_requests_total',
-      help: 'Total number of requests received',
+      help: 'Total number of requests received (SLO-1 API availability: denominator for success ratio)',
       labelNames: ['method', 'endpoint'] as const,
       registers: [this.registry],
     });
 
     // Total HTTP requests with status codes
+    // SLO: API availability (SLO-1) — 5xx responses count against the availability budget.
     this.httpRequestsTotal = new promClient.Counter({
       name: 'http_requests_total',
-      help: 'Total number of HTTP requests by status code',
+      help: 'Total number of HTTP requests by status code (SLO-1 API availability: 5xx vs total)',
       labelNames: ['method', 'path', 'status_code'] as const,
       registers: [this.registry],
     });
 
     // Histogram for request duration
+    // SLO: API latency (SLO-2) — p95/p99 request latency targets.
     this.httpRequestDuration = new promClient.Histogram({
       name: 'http_request_duration_seconds',
-      help: 'Duration of HTTP requests in seconds',
+      help: 'Duration of HTTP requests in seconds (SLO-2 API latency: p95/p99 targets)',
       labelNames: ['method', 'path'] as const,
       buckets: [0.01, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10],
       registers: [this.registry],
@@ -183,16 +190,18 @@ export class MetricsService {
     });
 
     // SEP Transaction Volume & Latency Metrics (Issue #917)
+    // SLO: Transaction success (SLO-3) — completed vs error ratio per SEP/asset.
     this.sepTransactionsTotal = new promClient.Counter({
       name: 'anchor_sep_transactions_total',
-      help: 'Total number of SEP protocol transactions by SEP type, asset, and status',
+      help: 'Total number of SEP protocol transactions by SEP type, asset, and status (SLO-3 transaction success ratio)',
       labelNames: ['sep', 'asset_code', 'status'] as const,
       registers: [this.registry],
     });
 
+    // SLO: Transaction latency (SLO-4) — processing duration per SEP operation.
     this.sepTransactionDuration = new promClient.Histogram({
       name: 'anchor_sep_transaction_duration_seconds',
-      help: 'Duration of SEP transaction processing in seconds',
+      help: 'Duration of SEP transaction processing in seconds (SLO-4 transaction latency)',
       labelNames: ['sep', 'operation'] as const,
       buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30],
       registers: [this.registry],
@@ -290,7 +299,7 @@ export class MetricsService {
     // typical completion times range from seconds to 30 minutes.
     this.sepTransactionCompletionDuration = new promClient.Histogram({
       name: 'sep_transaction_duration_seconds',
-      help: 'End-to-end duration of SEP transactions from creation to terminal status (completed/error)',
+      help: 'End-to-end duration of SEP transactions from creation to terminal status (completed/error) (SLO-4 transaction latency)',
       labelNames: ['sep_type', 'asset', 'status'] as const,
       buckets: [10, 30, 60, 120, 300, 600, 1800],
       registers: [this.registry],
@@ -322,6 +331,36 @@ export class MetricsService {
       name: 'webhook_rejects_total',
       help: 'Total number of rejected webhook deliveries by reason',
       labelNames: ['reason'] as const,
+    // SLO: Queue lag (SLO-5) — age of the oldest pending job in each queue.
+    this.queueLagSeconds = new promClient.Gauge({
+      name: 'queue_lag_seconds',
+      help: 'Age in seconds of the oldest pending item in a queue (SLO-5 queue lag)',
+      labelNames: ['queue'] as const,
+      registers: [this.registry],
+    });
+
+    // SLO: Queue lag (SLO-5) — distribution of queue lag observations for p95 tracking.
+    this.queueLagObservations = new promClient.Histogram({
+      name: 'queue_lag_observation_seconds',
+      help: 'Observed queue lag in seconds per queue (SLO-5 queue lag p95)',
+      labelNames: ['queue'] as const,
+      buckets: [1, 5, 10, 30, 60, 120, 300, 600, 1800],
+      registers: [this.registry],
+    });
+
+    // SLO: API availability (SLO-1) — current rolling availability ratio (0-1).
+    this.sloAvailabilityRatio = new promClient.Gauge({
+      name: 'slo_availability_ratio',
+      help: 'Rolling API availability ratio (0-1) used to evaluate SLO-1 API availability',
+      labelNames: ['window'] as const,
+      registers: [this.registry],
+    });
+
+    // SLO: Transaction success (SLO-3) — current rolling transaction success ratio (0-1).
+    this.sloTransactionSuccessRatio = new promClient.Gauge({
+      name: 'slo_transaction_success_ratio',
+      help: 'Rolling SEP transaction success ratio (0-1) used to evaluate SLO-3 transaction success',
+      labelNames: ['sep', 'asset_code', 'window'] as const,
       registers: [this.registry],
     });
   }
@@ -576,6 +615,28 @@ export class MetricsService {
    */
   incrementRpcNodeRecovery(provider: 'horizon' | 'soroban-rpc', nodeIndex: number): void {
     this.rpcNodeRecoveryTotal.inc({ provider, node_index: String(nodeIndex) });
+  }
+
+  /**
+   * SLO-5: Set the current queue lag (age in seconds of the oldest pending item).
+   */
+  setQueueLag(queue: string, lagSeconds: number): void {
+    this.queueLagSeconds.set({ queue }, lagSeconds);
+    this.queueLagObservations.observe({ queue }, lagSeconds);
+  }
+
+  /**
+   * SLO-1: Set the rolling API availability ratio (0-1) for a given window.
+   */
+  setSloAvailabilityRatio(window: string, ratio: number): void {
+    this.sloAvailabilityRatio.set({ window }, ratio);
+  }
+
+  /**
+   * SLO-3: Set the rolling SEP transaction success ratio (0-1) for a given window.
+   */
+  setSloTransactionSuccessRatio(sep: string, assetCode: string, window: string, ratio: number): void {
+    this.sloTransactionSuccessRatio.set({ sep, asset_code: assetCode, window }, ratio);
   }
 
   /**

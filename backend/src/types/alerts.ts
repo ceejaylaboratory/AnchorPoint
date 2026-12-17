@@ -5,4 +5,7 @@ export interface AlertPayload {
   currentBalance: number;
   thresholdAmount: number;
   checkedAt: string;
+  sloId?: string;
+  sloName?: string;
+  runbookUrl?: string;
 }

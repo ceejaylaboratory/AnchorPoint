@@ -14,12 +14,50 @@ export interface AlertEmailService {
   sendSystemAlert(recipients: string, alert: SystemAlertTemplateInput): Promise<void>;
 }
 
+type SloReferenceFields = {
+  sloId?: string;
+  sloName?: string;
+  runbookUrl?: string;
+};
+
+const extractSloReference = (alert: unknown): SloReferenceFields => {
+  const source = (alert ?? {}) as Record<string, unknown>;
+  const slo = (source.slo ?? {}) as Record<string, unknown>;
+
+  const pick = (...candidates: unknown[]): string | undefined => {
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    }
+    return undefined;
+  };
+
+  return {
+    sloId: pick(source.sloId, source.slo_id, slo.id, slo.sloId),
+    sloName: pick(source.sloName, source.slo_name, slo.name, slo.sloName),
+    runbookUrl: pick(source.runbookUrl, source.runbook_url, slo.runbookUrl, slo.runbook_url),
+  };
+};
+
+const buildSloLogMetadata = (alert: unknown): Record<string, string> => {
+  const { sloId, sloName, runbookUrl } = extractSloReference(alert);
+  const metadata: Record<string, string> = {};
+
+  if (sloId) metadata.sloId = sloId;
+  if (sloName) metadata.sloName = sloName;
+  if (runbookUrl) metadata.runbookUrl = runbookUrl;
+
+  return metadata;
+};
+
 export class SmtpAlertEmailService implements AlertEmailService {
   async sendHotWalletLowBalanceAlert(recipients: string, alert: AlertPayload): Promise<void> {
     const content = renderHotWalletLowBalanceAlert(alert);
     await this.sendAlertEmail(recipients, content, {
       logContext: 'hot wallet low balance',
       walletLabel: alert.walletLabel,
+      ...buildSloLogMetadata(alert),
     });
   }
 
@@ -28,6 +66,7 @@ export class SmtpAlertEmailService implements AlertEmailService {
     await this.sendAlertEmail(recipients, content, {
       logContext: 'system alert',
       metric: alert.metric,
+      ...buildSloLogMetadata(alert),
     });
   }
 

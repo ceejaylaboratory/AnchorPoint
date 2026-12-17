@@ -10,6 +10,8 @@ pub enum DataKey {
     ClaimableBalance(u64),
     /// Monotonic counter used to allocate claimable balance ids.
     BalanceCounter,
+    /// Whether the contract is paused (emergency circuit breaker).
+    Paused,
 }
 
 /// A claimable balance held in escrow until claimed or clawed back.

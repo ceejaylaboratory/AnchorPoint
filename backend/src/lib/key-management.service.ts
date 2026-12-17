@@ -9,6 +9,16 @@
  * - Plaintext key material is never included in error messages
  * - Plaintext key material is never written to files or database
  * - Decrypted keys are held in memory only, scoped to operation lifetime
+ *
+ * Key types managed by this service (see docs/KEY_MANAGEMENT.md):
+ * - signing: anchor transaction signing key (ANCHOR_SECRET_KEY)
+ * - distribution: Stellar asset distribution key (STELLAR_DISTRIBUTION_SECRET)
+ * - admin: anchor admin / fee-bump key (STELLAR_FEE_BUMP_SECRET)
+ * - contract-admin: Soroban contract admin key (SIGNING_KEY)
+ *
+ * Rotation drill runbook: docs/KEY_ROTATION_DRILL.md
+ * Rotation drill scripts: scripts/rotate-kms-key.sh, scripts/rotate-vault-key.sh
+ * Secret scanning patterns: .gitleaks.toml (Stellar S... secret seeds, KMS/Vault tokens)
  */
 
 import logger from '../utils/logger';
@@ -543,6 +553,55 @@ class VaultService implements IKeyManagementService {
 }
 
 /**
+ * Metadata describing a managed key type and the env var that holds it.
+ * Used by the rotation drill runbook and scripts to enumerate keys without
+ * ever reading or exposing plaintext material.
+ */
+export interface ManagedKeyDescriptor {
+  /** Logical key type (signing, distribution, admin, contract-admin) */
+  keyType: 'signing' | 'distribution' | 'admin' | 'contract-admin';
+  /** Environment variable name that stores the (encrypted) key */
+  envVar: string;
+  /** Human-readable description for runbooks */
+  description: string;
+}
+
+/**
+ * Canonical registry of Stellar key types managed by this service.
+ * Keep in sync with docs/KEY_MANAGEMENT.md and docs/KEY_ROTATION_DRILL.md.
+ */
+export const MANAGED_KEY_DESCRIPTORS: readonly ManagedKeyDescriptor[] = [
+  {
+    keyType: 'signing',
+    envVar: 'ANCHOR_SECRET_KEY',
+    description: 'Anchor transaction signing key (SEP-1/SEP-24)',
+  },
+  {
+    keyType: 'distribution',
+    envVar: 'STELLAR_DISTRIBUTION_SECRET',
+    description: 'Stellar asset distribution account key',
+  },
+  {
+    keyType: 'admin',
+    envVar: 'STELLAR_FEE_BUMP_SECRET',
+    description: 'Anchor admin / fee-bump sponsor key',
+  },
+  {
+    keyType: 'contract-admin',
+    envVar: 'SIGNING_KEY',
+    description: 'Soroban contract admin key',
+  },
+] as const;
+
+/**
+ * Return the list of managed key descriptors. Safe to log: contains only
+ * key type names and env var names, never key material.
+ */
+export function getManagedKeyDescriptors(): readonly ManagedKeyDescriptor[] {
+  return MANAGED_KEY_DESCRIPTORS;
+}
+
+/**
  * Factory function to create appropriate key management service
  */
 export function createKeyManagementService(config: KeyManagementConfig): IKeyManagementService {
@@ -794,6 +853,80 @@ export async function resolveSensitiveEnvSecrets(
   }
 
   return resolved;
+}
+
+/**
+ * Rotation drill helper: report the current encryption key version for the
+ * configured backend without touching any plaintext key material.
+ *
+ * Used by the rotation drill runbook (docs/KEY_ROTATION_DRILL.md) to verify
+ * that a rotation actually advanced the key version before re-encrypting
+ * secrets. Returns a safe, loggable summary.
+ */
+export async function getCurrentKeyVersion(
+  kmsService?: IKeyManagementService | null
+): Promise<{
+  backend: string;
+  keyVersion: string;
+  healthy: boolean;
+}> {
+  let kms = kmsService;
+  if (kms === undefined) {
+    try {
+      kms = getKeyManagementService();
+    } catch {
+      kms = null;
+    }
+  }
+
+  if (!kms) {
+    throw new KeyManagementError(
+      KeyManagementErrorType.INVALID_CONFIG,
+      'Cannot query key version: key management service is not initialized'
+    );
+  }
+
+  const healthy = await kms.isHealthy();
+  const backend = (kms as any).constructor?.name === 'VaultService' ? 'vault' : 'aws-kms';
+  const keyVersion =
+    backend === 'aws-kms'
+      ? (kms as any).keyArn ?? 'unknown'
+      : (kms as any).transitPath ?? 'unknown';
+
+  return { backend, keyVersion, healthy };
+}
+
+/**
+ * Rotation drill helper: execute the backend key rotation and return a
+ * loggable summary. Never logs or returns plaintext key material.
+ */
+export async function runKeyRotationDrill(
+  kmsService?: IKeyManagementService | null
+): Promise<KeyRotationResult> {
+  let kms = kmsService;
+  if (kms === undefined) {
+    try {
+      kms = getKeyManagementService();
+    } catch {
+      kms = null;
+    }
+  }
+
+  if (!kms) {
+    throw new KeyManagementError(
+      KeyManagementErrorType.INVALID_CONFIG,
+      'Cannot run rotation drill: key management service is not initialized'
+    );
+  }
+
+  const result = await kms.rotateEncryptionKey();
+  logger.info('Key rotation drill completed', {
+    backend: result.backend,
+    rotated: result.rotated,
+    keyVersion: result.keyVersion,
+    success: result.success,
+  });
+  return result;
 }
 
 /**
