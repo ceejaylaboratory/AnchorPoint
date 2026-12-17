@@ -2,14 +2,20 @@
 //! SEP-41 Compatible Token Wrapper
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, IntoVal, String,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
+    Env, IntoVal, String,
 };
 
 /// Maximum number of token transfers allowed in a single batch operation.
 const MAX_BATCH_SIZE: u32 = 100;
 
-/// Contract-level errors returned by batch operations.
-#[contracttype]
+/// Contract error codes. `batch_transfer` returns them; every other entry
+/// point fails with them via `panic_with_error!`, so clients see
+/// `Error(Contract, #code)` either way.
+///
+/// The numbers are part of the public interface (see
+/// `docs/CONTRACT_ERRORS.md`): never renumber or reuse a code, only append.
+#[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum ContractError {
@@ -19,6 +25,25 @@ pub enum ContractError {
     BatchTooLarge = 2,
     /// The contract is paused; sensitive operations are blocked.
     ContractPaused = 3,
+    /// `initialize` was called on an already initialized contract.
+    AlreadyInitialized = 4,
+    /// The contract has not been initialized (no admin, name or symbol).
+    NotInitialized = 5,
+    /// The amount is zero or negative where a positive amount is required,
+    /// or negative where zero is allowed.
+    InvalidAmount = 6,
+    /// The holder's balance is lower than the amount.
+    InsufficientBalance = 7,
+    /// The spender's live allowance is lower than the amount.
+    InsufficientAllowance = 8,
+    /// A non-zero approval was given an `expiration_ledger` already in the past.
+    ExpirationInPast = 9,
+    /// The permit's `deadline` timestamp has passed.
+    PermitExpired = 10,
+    /// The permit's `nonce` is not the owner's current nonce.
+    InvalidNonce = 11,
+    /// A balance or total supply would overflow `i128`.
+    Overflow = 12,
 }
 
 #[contracttype]
@@ -57,7 +82,7 @@ pub struct TokenContract;
 impl TokenContract {
     pub fn initialize(env: Env, admin: Address, decimals: u32, name: String, symbol: String) {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            panic_with_error!(&env, ContractError::AlreadyInitialized);
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -78,7 +103,7 @@ impl TokenContract {
             .storage()
             .instance()
             .get(&DataKey::Admin)
-            .expect("admin not set");
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &true);
         env.events().publish((symbol_short!("paused"),), admin);
@@ -92,7 +117,7 @@ impl TokenContract {
             .storage()
             .instance()
             .get(&DataKey::Admin)
-            .expect("admin not set");
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &false);
         env.events().publish((symbol_short!("unpaused"),), admin);
@@ -108,18 +133,22 @@ impl TokenContract {
 
     pub fn mint(env: Env, to: Address, token_id: u64, amount: i128) {
         Self::require_not_paused(&env);
-        assert!(amount > 0, "amount must be positive");
+        if amount <= 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
         let admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
-            .expect("admin not set");
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         admin.require_auth();
 
         let bal = Self::balance_of(env.clone(), to.clone(), token_id);
         env.storage().persistent().set(
             &DataKey::Balance(token_id, to.clone()),
-            &bal.checked_add(amount).expect("balance overflow"),
+            &bal
+                .checked_add(amount)
+                .unwrap_or_else(|| panic_with_error!(&env, ContractError::Overflow)),
         );
 
         let supply: i128 = env
@@ -129,7 +158,9 @@ impl TokenContract {
             .unwrap_or(0);
         env.storage().instance().set(
             &DataKey::TotalSupply(token_id),
-            &supply.checked_add(amount).expect("supply overflow"),
+            &supply
+                .checked_add(amount)
+                .unwrap_or_else(|| panic_with_error!(&env, ContractError::Overflow)),
         );
 
         // Topic: event name + token_id (u64 scalar); to + amount in data.
@@ -193,7 +224,9 @@ impl TokenContract {
         expiration_ledger: u32,
     ) {
         owner.require_auth();
-        assert!(amount >= 0, "amount must be non-negative");
+        if amount < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
 
         let key = DataKey::Allowance(token_id, owner.clone(), spender.clone());
 
@@ -202,10 +235,9 @@ impl TokenContract {
             // storing a zero, so it stops accruing storage rental.
             env.storage().persistent().remove(&key);
         } else {
-            assert!(
-                expiration_ledger >= env.ledger().sequence(),
-                "expiration ledger is in the past"
-            );
+            if expiration_ledger < env.ledger().sequence() {
+                panic_with_error!(&env, ContractError::ExpirationInPast);
+            }
             env.storage().persistent().set(
                 &key,
                 &AllowanceValue {
@@ -254,16 +286,21 @@ impl TokenContract {
         deadline: u64,
         expiration_ledger: u32,
     ) {
-        assert!(amount >= 0, "amount must be non-negative");
-        assert!(env.ledger().timestamp() <= deadline, "permit expired");
-        assert!(
-            expiration_ledger >= env.ledger().sequence(),
-            "expiration ledger is in the past"
-        );
+        if amount < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        if env.ledger().timestamp() > deadline {
+            panic_with_error!(&env, ContractError::PermitExpired);
+        }
+        if expiration_ledger < env.ledger().sequence() {
+            panic_with_error!(&env, ContractError::ExpirationInPast);
+        }
 
         let current_nonce =
             Self::permit_nonce(env.clone(), owner.clone(), spender.clone(), token_id);
-        assert!(nonce == current_nonce, "invalid nonce");
+        if nonce != current_nonce {
+            panic_with_error!(&env, ContractError::InvalidNonce);
+        }
 
         // expiration_ledger is part of the signed payload so a relayer cannot
         // extend the lifetime of an approval the owner agreed to.
@@ -323,7 +360,9 @@ impl TokenContract {
             // storage rental the first time anyone touches it.
             let entry = Self::load_live_allowance(&env, &key);
             let allowance = entry.as_ref().map(|a| a.amount).unwrap_or(0);
-            assert!(allowance >= amount, "insufficient allowance");
+            if allowance < amount {
+                panic_with_error!(&env, ContractError::InsufficientAllowance);
+            }
 
             let remaining = allowance - amount;
             if remaining == 0 {
@@ -351,9 +390,13 @@ impl TokenContract {
     pub fn burn(env: Env, from: Address, token_id: u64, amount: i128) {
         Self::require_not_paused(&env);
         from.require_auth();
-        assert!(amount > 0, "amount must be positive");
+        if amount <= 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
         let bal = Self::balance_of(env.clone(), from.clone(), token_id);
-        assert!(bal >= amount, "insufficient balance");
+        if bal < amount {
+            panic_with_error!(&env, ContractError::InsufficientBalance);
+        }
 
         env.storage()
             .persistent()
@@ -377,7 +420,7 @@ impl TokenContract {
             .storage()
             .instance()
             .get(&DataKey::Admin)
-            .expect("admin not set");
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         admin.require_auth();
         env.storage()
             .instance()
@@ -476,11 +519,17 @@ impl TokenContract {
     }
 
     pub fn name(env: Env) -> String {
-        env.storage().instance().get(&DataKey::Name).unwrap()
+        env.storage()
+            .instance()
+            .get(&DataKey::Name)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
     pub fn symbol(env: Env) -> String {
-        env.storage().instance().get(&DataKey::Symbol).unwrap()
+        env.storage()
+            .instance()
+            .get(&DataKey::Symbol)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
     }
 
     pub fn get_past_balance(env: Env, owner: Address, token_id: u64, ledger: u32) -> i128 {
@@ -530,25 +579,33 @@ impl TokenContract {
             .instance()
             .get(&DataKey::Paused)
             .unwrap_or(false);
-        assert!(!paused, "contract is paused");
+        if paused {
+            panic_with_error!(env, ContractError::ContractPaused);
+        }
     }
 
     fn do_transfer(env: &Env, from: Address, to: Address, token_id: u64, amount: i128) {
         Self::require_not_paused(env);
-        assert!(amount > 0, "amount must be positive");
+        if amount <= 0 {
+            panic_with_error!(env, ContractError::InvalidAmount);
+        }
         let from_bal = env
             .storage()
             .persistent()
             .get::<_, i128>(&DataKey::Balance(token_id, from.clone()))
             .unwrap_or(0);
-        assert!(from_bal >= amount, "insufficient balance");
+        if from_bal < amount {
+            panic_with_error!(env, ContractError::InsufficientBalance);
+        }
 
         let current_ledger = env.ledger().sequence();
         Self::_write_checkpoint(env, from.clone(), token_id, current_ledger, from_bal);
 
         env.storage().persistent().set(
             &DataKey::Balance(token_id, from.clone()),
-            &from_bal.checked_sub(amount).expect("balance underflow"),
+            &from_bal
+                .checked_sub(amount)
+                .unwrap_or_else(|| panic_with_error!(env, ContractError::Overflow)),
         );
         let to_bal = env
             .storage()
@@ -560,7 +617,9 @@ impl TokenContract {
 
         env.storage().persistent().set(
             &DataKey::Balance(token_id, to.clone()),
-            &to_bal.checked_add(amount).expect("balance overflow"),
+            &to_bal
+                .checked_add(amount)
+                .unwrap_or_else(|| panic_with_error!(env, ContractError::Overflow)),
         );
 
         // Topic: event name + token_id (u64 scalar); from + to + amount in data.
@@ -695,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "amount must be positive")]
+    #[should_panic(expected = "HostError: Error(Contract, #6)")]
     fn test_mint_zero_panics() {
         let (env, client, _) = setup();
         let user = Address::generate(&env);
@@ -749,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "permit expired")]
+    #[should_panic(expected = "HostError: Error(Contract, #10)")]
     fn test_permit_expired_panics() {
         let (env, client, _) = setup();
         let owner = Address::generate(&env);
@@ -769,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "invalid nonce")]
+    #[should_panic(expected = "HostError: Error(Contract, #11)")]
     fn test_permit_replay_panics() {
         let (env, client, _) = setup();
         let owner = Address::generate(&env);
@@ -858,7 +917,74 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "already initialized")]
+    fn test_failures_report_registered_error_codes() {
+        let (env, client, admin) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        let name = String::from_str(&env, "AnchorToken");
+        client.mint(&alice, &1, &100);
+
+        assert_eq!(
+            client.try_initialize(&admin, &7u32, &name, &name),
+            Err(Ok(ContractError::AlreadyInitialized.into()))
+        );
+        assert_eq!(
+            client.try_mint(&alice, &1, &0),
+            Err(Ok(ContractError::InvalidAmount.into()))
+        );
+        assert_eq!(
+            client.try_mint(&alice, &1, &i128::MAX),
+            Err(Ok(ContractError::Overflow.into()))
+        );
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &101),
+            Err(Ok(ContractError::InsufficientBalance.into()))
+        );
+        assert_eq!(
+            client.try_transfer_from(&bob, &alice, &bob, &1, &1),
+            Err(Ok(ContractError::InsufficientAllowance.into()))
+        );
+
+        env.ledger().with_mut(|li| {
+            li.sequence_number = 100;
+            li.timestamp = 1_000;
+        });
+        assert_eq!(
+            client.try_approve(&alice, &bob, &1, &10, &99),
+            Err(Ok(ContractError::ExpirationInPast.into()))
+        );
+        assert_eq!(
+            client.try_permit(&alice, &bob, &1, &10, &0, &999, &FAR_FUTURE_LEDGER),
+            Err(Ok(ContractError::PermitExpired.into()))
+        );
+        assert_eq!(
+            client.try_permit(&alice, &bob, &1, &10, &5, &u64::MAX, &FAR_FUTURE_LEDGER),
+            Err(Ok(ContractError::InvalidNonce.into()))
+        );
+
+        let ids = soroban_sdk::Vec::from_array(&env, [1u64, 1u64]);
+        let amounts = soroban_sdk::Vec::from_array(&env, [1i128]);
+        assert_eq!(
+            client.try_batch_transfer(&alice, &bob, &ids, &amounts),
+            Err(Ok(ContractError::VectorLengthMismatch))
+        );
+
+        client.pause();
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &1),
+            Err(Ok(ContractError::ContractPaused.into()))
+        );
+
+        let uninitialized_id = env.register(TokenContract, ());
+        let uninitialized = TokenContractClient::new(&env, &uninitialized_id);
+        assert_eq!(
+            uninitialized.try_name(),
+            Err(Ok(ContractError::NotInitialized.into()))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #4)")]
     fn test_initialize_twice_panics() {
         let (env, client, admin) = setup();
         client.initialize(
@@ -887,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "insufficient allowance")]
+    #[should_panic(expected = "HostError: Error(Contract, #8)")]
     fn test_transfer_from_insufficient_allowance() {
         let (env, client, _) = setup();
         let alice = Address::generate(&env);
@@ -959,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "insufficient allowance")]
+    #[should_panic(expected = "HostError: Error(Contract, #8)")]
     fn test_transfer_from_expired_allowance_panics() {
         let (env, client, _) = setup();
         let alice = Address::generate(&env);
@@ -1089,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "expiration ledger is in the past")]
+    #[should_panic(expected = "HostError: Error(Contract, #9)")]
     fn test_approve_with_past_expiration_panics() {
         let (env, client, _) = setup();
         let alice = Address::generate(&env);
@@ -1173,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "expiration ledger is in the past")]
+    #[should_panic(expected = "HostError: Error(Contract, #9)")]
     fn test_permit_with_past_expiration_panics() {
         let (env, client, _) = setup();
         let owner = Address::generate(&env);
@@ -1261,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "contract is paused")]
+    #[should_panic(expected = "HostError: Error(Contract, #3)")]
     fn test_mint_blocked_when_paused() {
         let (env, client, _) = setup();
         let user = Address::generate(&env);
@@ -1270,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "contract is paused")]
+    #[should_panic(expected = "HostError: Error(Contract, #3)")]
     fn test_transfer_blocked_when_paused() {
         let (env, client, _) = setup();
         let alice = Address::generate(&env);
@@ -1281,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "contract is paused")]
+    #[should_panic(expected = "HostError: Error(Contract, #3)")]
     fn test_burn_blocked_when_paused() {
         let (env, client, _) = setup();
         let alice = Address::generate(&env);
@@ -1314,6 +1440,229 @@ mod tests {
         client.unpause();
         client.transfer(&alice, &bob, &1, &100);
         assert_eq!(client.balance_of(&bob, &1), 100);
+    }
+}
+
+/// ============================================================================
+/// Interface compliance
+/// ============================================================================
+/// Metadata, balance and allowance behavior that integrators rely on, including
+/// the edge cases. `docs/TOKEN_INTERFACE.md` documents where this contract
+/// differs from the standard SEP-41 interface.
+#[cfg(test)]
+mod interface_compliance {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    const NO_EXPIRY: u32 = u32::MAX;
+
+    fn setup() -> (Env, TokenContractClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(TokenContract, ());
+        let client = TokenContractClient::new(&env, &id);
+        client.initialize(
+            &Address::generate(&env),
+            &6u32,
+            &String::from_str(&env, "Anchor USD"),
+            &String::from_str(&env, "AUSD"),
+        );
+        (env, client)
+    }
+
+    fn err(e: ContractError) -> Result<soroban_sdk::Error, soroban_sdk::InvokeError> {
+        Ok(e.into())
+    }
+
+    #[test]
+    fn metadata_returns_the_initialize_arguments() {
+        let (env, client) = setup();
+        assert_eq!(client.decimals(), 6);
+        assert_eq!(client.name(), String::from_str(&env, "Anchor USD"));
+        assert_eq!(client.symbol(), String::from_str(&env, "AUSD"));
+    }
+
+    #[test]
+    fn metadata_before_initialize() {
+        let env = Env::default();
+        let id = env.register(TokenContract, ());
+        let client = TokenContractClient::new(&env, &id);
+        // Non-standard: decimals falls back to 7 instead of failing.
+        assert_eq!(client.decimals(), 7);
+        assert_eq!(client.try_name(), Err(err(ContractError::NotInitialized)));
+        assert_eq!(client.try_symbol(), Err(err(ContractError::NotInitialized)));
+    }
+
+    #[test]
+    fn unknown_holders_and_token_ids_have_zero_balance_and_supply() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        assert_eq!(client.balance_of(&Address::generate(&env), &1), 0);
+        assert_eq!(client.balance_of(&alice, &2), 0);
+        assert_eq!(client.total_supply(&2), 0);
+    }
+
+    #[test]
+    fn balances_are_tracked_per_token_id() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        client.mint(&alice, &2, &50);
+
+        client.transfer(&alice, &bob, &1, &30);
+        assert_eq!(client.balance_of(&alice, &1), 70);
+        assert_eq!(client.balance_of(&alice, &2), 50);
+        assert_eq!(client.balance_of(&bob, &1), 30);
+        assert_eq!(client.balance_of(&bob, &2), 0);
+    }
+
+    #[test]
+    fn transfer_of_the_whole_balance_leaves_zero() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+
+        client.transfer(&alice, &bob, &1, &100);
+        assert_eq!(client.balance_of(&alice, &1), 0);
+        assert_eq!(client.balance_of(&bob, &1), 100);
+        assert_eq!(client.total_supply(&1), 100);
+    }
+
+    #[test]
+    fn transfer_to_self_keeps_the_balance() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+
+        client.transfer(&alice, &alice, &1, &40);
+        assert_eq!(client.balance_of(&alice, &1), 100);
+        assert_eq!(client.total_supply(&1), 100);
+    }
+
+    #[test]
+    fn transfer_rejects_zero_negative_and_overdrawn_amounts() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &0),
+            Err(err(ContractError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &-1),
+            Err(err(ContractError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &101),
+            Err(err(ContractError::InsufficientBalance))
+        );
+        assert_eq!(client.balance_of(&alice, &1), 100);
+        assert_eq!(client.balance_of(&bob, &1), 0);
+    }
+
+    #[test]
+    fn approve_replaces_the_allowance_instead_of_adding() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+
+        client.approve(&alice, &spender, &1, &100, &NO_EXPIRY);
+        client.approve(&alice, &spender, &1, &40, &NO_EXPIRY);
+        assert_eq!(client.allowance(&alice, &spender, &1), 40);
+    }
+
+    #[test]
+    fn approve_rejects_a_negative_amount() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        assert_eq!(
+            client.try_approve(&alice, &spender, &1, &-1, &NO_EXPIRY),
+            Err(err(ContractError::InvalidAmount))
+        );
+        assert_eq!(client.allowance(&alice, &spender, &1), 0);
+    }
+
+    #[test]
+    fn allowances_are_per_token_id() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        client.mint(&alice, &2, &100);
+
+        client.approve(&alice, &spender, &1, &50, &NO_EXPIRY);
+        assert_eq!(client.allowance(&alice, &spender, &2), 0);
+        assert_eq!(
+            client.try_transfer_from(&spender, &alice, &bob, &2, &1),
+            Err(err(ContractError::InsufficientAllowance))
+        );
+    }
+
+    #[test]
+    fn transfer_from_spends_the_allowance_and_moves_the_balance() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        client.approve(&alice, &spender, &1, &60, &NO_EXPIRY);
+
+        client.transfer_from(&spender, &alice, &bob, &1, &25);
+        assert_eq!(client.allowance(&alice, &spender, &1), 35);
+        assert_eq!(client.balance_of(&alice, &1), 75);
+        assert_eq!(client.balance_of(&bob, &1), 25);
+    }
+
+    #[test]
+    fn transfer_from_beyond_the_balance_fails_and_keeps_the_allowance() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &10);
+        client.approve(&alice, &spender, &1, &50, &NO_EXPIRY);
+
+        assert_eq!(
+            client.try_transfer_from(&spender, &alice, &bob, &1, &20),
+            Err(err(ContractError::InsufficientBalance))
+        );
+        assert_eq!(client.allowance(&alice, &spender, &1), 50);
+        assert_eq!(client.balance_of(&alice, &1), 10);
+    }
+
+    #[test]
+    fn transfer_from_rejects_a_zero_amount() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        client.mint(&alice, &1, &10);
+        client.approve(&alice, &spender, &1, &5, &NO_EXPIRY);
+
+        assert_eq!(
+            client.try_transfer_from(&spender, &alice, &spender, &1, &0),
+            Err(err(ContractError::InvalidAmount))
+        );
+    }
+
+    #[test]
+    fn burn_beyond_the_balance_fails_and_keeps_the_supply() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &10);
+
+        assert_eq!(
+            client.try_burn(&alice, &1, &11),
+            Err(err(ContractError::InsufficientBalance))
+        );
+        assert_eq!(client.balance_of(&alice, &1), 10);
+        assert_eq!(client.total_supply(&1), 10);
     }
 }
 
