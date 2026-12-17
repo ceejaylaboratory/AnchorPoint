@@ -4,6 +4,7 @@ import {
   COPY_FEEDBACK_MS,
   useCopyFeedback,
 } from '../hooks/useCopyFeedback';
+import { truncateAddress } from '../lib/clipboard';
 
 interface CopyableTextProps {
   value: string;
@@ -16,8 +17,7 @@ interface CopyableTextProps {
 export { COPY_FEEDBACK_MS };
 
 export function truncateHash(value: string): string {
-  if (value.length <= 16) return value;
-  return `${value.slice(0, 8)}...${value.slice(-6)}`;
+  return truncateAddress(value, 8, 6);
 }
 
 export const CopyableText: React.FC<CopyableTextProps> = ({

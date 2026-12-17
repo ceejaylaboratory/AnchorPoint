@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { COPY_FEEDBACK_MS, useCopyFeedback } from '../hooks/useCopyFeedback';
+import { truncateAddress } from '../lib/clipboard';
 
 interface CopyablePublicKeyProps {
   publicKey: string;
@@ -10,17 +11,12 @@ interface CopyablePublicKeyProps {
 // Re-exported for existing tests and consumers.
 export { COPY_FEEDBACK_MS };
 
-const shortenPublicKey = (publicKey: string) => {
-  if (publicKey.length <= 16) return publicKey;
-  return `${publicKey.slice(0, 8)}...${publicKey.slice(-8)}`;
-};
-
 export const CopyablePublicKey: React.FC<CopyablePublicKeyProps> = ({
   publicKey,
   label = 'Public key',
 }) => {
   const { state, copy } = useCopyFeedback();
-  const displayKey = useMemo(() => shortenPublicKey(publicKey), [publicKey]);
+  const displayKey = useMemo(() => truncateAddress(publicKey, 8, 8), [publicKey]);
   const isCopied = state === 'copied';
 
   return (
