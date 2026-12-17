@@ -21,6 +21,7 @@ import { ConfirmModal } from './ConfirmModal';
 import { CopyableText } from './CopyableText';
 import { TableShortcutHints } from './TableShortcutHints';
 import { useTableRowKeyboardNavigation } from '../hooks/useKeyboardShortcuts';
+import { formatCryptoAmount, formatFiatAmount } from '../lib/amountFormat';
 
 export interface VaultRecord {
   id: string;
@@ -507,7 +508,7 @@ export const AdminWidgets: React.FC<AdminWidgetsProps> = ({
           </div>
           <div className="mt-3 flex items-baseline justify-between">
             <span className="text-3xl font-bold font-display text-amber-400">
-              ${totalAtRiskCollateralUSD.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              {formatFiatAmount(totalAtRiskCollateralUSD, { currency: 'USD', showSymbol: true })}
             </span>
             <span className="text-xs text-slate-400">USD Valuation</span>
           </div>
@@ -687,18 +688,18 @@ export const AdminWidgets: React.FC<AdminWidgetsProps> = ({
                       </td>
                       <td className="p-4">
                         <div className="font-medium text-slate-200">
-                          {vault.collateralAmount.toLocaleString()} {vault.collateralAsset}
+                          {formatCryptoAmount(vault.collateralAmount, { asset: vault.collateralAsset })} {vault.collateralAsset}
                         </div>
                         <div className="text-xs text-slate-500">
-                          ${collateralUSD.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          {formatFiatAmount(collateralUSD, { currency: 'USD', showSymbol: true })}
                         </div>
                       </td>
                       <td className="p-4">
                         <div className="font-medium text-slate-200">
-                          {vault.debtAmount.toLocaleString()} {vault.debtAsset}
+                          {formatCryptoAmount(vault.debtAmount, { asset: vault.debtAsset })} {vault.debtAsset}
                         </div>
                         <div className="text-xs text-slate-500">
-                          ${debtUSD.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          {formatFiatAmount(debtUSD, { currency: 'USD', showSymbol: true })}
                         </div>
                       </td>
                       <td className="p-4 font-mono text-slate-400 text-xs">
@@ -1230,7 +1231,7 @@ export const OracleMonitor: React.FC<OracleMonitorProps> = ({
                   >
                     <td className="p-4 font-medium text-slate-200">{feed.asset}</td>
                     <td className="p-4 font-mono text-slate-200">
-                      ${feed.price.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 4 })}
+                      {formatFiatAmount(feed.price, { currency: 'USD', minDecimals: 4, maxDecimals: 4, showSymbol: true })}
                     </td>
                     <td className="p-4">
                       <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-slate-800 text-xs font-bold text-slate-400">

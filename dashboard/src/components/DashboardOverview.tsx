@@ -10,6 +10,7 @@ import type { UiConfig } from '../types';
 import { CopyableText } from './CopyableText';
 import { TableShortcutHints } from './TableShortcutHints';
 import { useTableRowKeyboardNavigation } from '../hooks/useKeyboardShortcuts';
+import { formatFiatAmount } from '../lib/amountFormat';
 
 export type StatusFilter = 'All' | 'Pending' | 'Completed' | 'Failed';
 
@@ -50,8 +51,7 @@ const OVERVIEW_TRANSACTIONS: OverviewTransaction[] = Array.from({ length: 12 }, 
   };
 });
 
-const fmtAmount = (n: number) =>
-  n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtAmount = (n: number) => formatFiatAmount(n, { currency: 'USD' });
 
 /**
  * Maps an arbitrary URL `status` value to a supported filter. Unknown values

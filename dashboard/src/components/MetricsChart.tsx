@@ -12,6 +12,7 @@ import {
   YAxis,
 } from 'recharts';
 import { ChartSkeleton } from './Skeletons';
+import { formatCompactFiatAmount, formatFiatAmount } from '../lib/amountFormat';
 
 export type VolumePoint = {
   /** ISO date (YYYY-MM-DD) for the trading day. */
@@ -48,18 +49,12 @@ const MARKS = [
 const AXIS_INK = '#94a3b8';
 const GRID_INK = 'rgba(148,163,184,0.14)';
 
-const usdFull = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  maximumFractionDigits: 2,
-});
+const formatUsdFull = (value: number) =>
+  formatFiatAmount(value, { currency: 'USD', minDecimals: 2, maxDecimals: 2, showSymbol: true });
 
 /** Compact axis form — full precision is reserved for the tooltip. */
-const formatAxisUsd = (value: number): string => {
-  if (Math.abs(value) >= 1_000_000) return `$${(value / 1_000_000).toFixed(1)}M`;
-  if (Math.abs(value) >= 1_000) return `$${Math.round(value / 1_000)}K`;
-  return `$${value}`;
-};
+const formatAxisUsd = (value: number): string =>
+  formatCompactFiatAmount(value, { currency: 'USD' });
 
 const formatDayLabel = (iso: string): string => {
   const parsed = new Date(`${iso}T00:00:00Z`);
@@ -118,7 +113,7 @@ const VolumeTooltip = ({
               />
               <span className="text-slate-400">{series.label}</span>
               <span className="ml-auto font-mono font-medium text-slate-100">
-                {usdFull.format(Number(entry.value ?? 0))}
+                {formatUsdFull(Number(entry.value ?? 0))}
               </span>
             </div>
           );
@@ -185,8 +180,8 @@ export const MetricsChart = ({ data, defaultWindow = '7d', isLoading = false }: 
         <div>
           <h3 className="font-display text-xl font-bold text-slate-100">Daily Volume</h3>
           <p className="mt-0.5 text-xs text-slate-500">
-            Deposits {usdFull.format(totals.deposits)} · Withdrawals{' '}
-            {usdFull.format(totals.withdrawals)}
+            Deposits {formatUsdFull(totals.deposits)} · Withdrawals{' '}
+            {formatUsdFull(totals.withdrawals)}
           </p>
         </div>
 
@@ -241,7 +236,7 @@ export const MetricsChart = ({ data, defaultWindow = '7d', isLoading = false }: 
         className="min-h-64 flex-1 animate-fade-in"
         data-testid="metrics-chart-plot"
         role="img"
-        aria-label={`Daily deposit and withdrawal volume over the last ${days} days. Deposits total ${usdFull.format(totals.deposits)}, withdrawals total ${usdFull.format(totals.withdrawals)}.`}
+        aria-label={`Daily deposit and withdrawal volume over the last ${days} days. Deposits total ${formatUsdFull(totals.deposits)}, withdrawals total ${formatUsdFull(totals.withdrawals)}.`}
       >
         <ResponsiveContainer width="100%" height="100%">
           {mark === 'line' ? (

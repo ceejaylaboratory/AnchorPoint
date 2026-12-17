@@ -12,6 +12,8 @@ import { BiometricConfirmation } from './BiometricConfirmation';
 import { DepositErrorAlert } from './DepositErrorAlert';
 import { useTranslation } from '../i18n/config';
 import { useNetworkStatus } from '../hooks/useNetworkStatus';
+import BigNumber from 'bignumber.js';
+import { formatCryptoAmount } from '../lib/amountFormat';
 
 export interface FormValues {
   [key: string]: string;
@@ -73,7 +75,7 @@ const getFieldType = (key: string): React.HTMLInputTypeAttribute => {
 };
 
 const formatAmount = (value: number, decimals: number) =>
-  value.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: decimals });
+  formatCryptoAmount(value, { decimals, minDecimals: 0, maxDecimals: decimals });
 
 /** Builds the decimal-digit pattern for an asset, e.g. 2 → /^\d+(\.\d{1,2})?$/ */
 export function amountPattern(decimals: number): RegExp {
@@ -124,9 +126,9 @@ export function validateField(
         : 'Enter a whole number amount.';
     }
 
-    const amount = Number.parseFloat(trimmed);
-    if (amount <= 0) return t ? t('deposit.errors.amountPositive') : 'Deposit amount must be greater than zero.';
-    if (amount < limits.min) {
+    const amount = new BigNumber(trimmed);
+    if (amount.lte(0)) return t ? t('deposit.errors.amountPositive') : 'Deposit amount must be greater than zero.';
+    if (amount.lt(limits.min)) {
       return t
         ? t('deposit.errors.amountMin', {
             asset: assetCode,
@@ -134,7 +136,7 @@ export function validateField(
           })
         : `Minimum ${assetCode} deposit is ${formatAmount(limits.min, limits.decimals)}.`;
     }
-    if (amount > limits.max) {
+    if (amount.gt(limits.max)) {
       return t
         ? t('deposit.errors.amountMax', {
             asset: assetCode,

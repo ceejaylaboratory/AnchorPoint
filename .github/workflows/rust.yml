@@ -20,6 +20,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32v1-none
 
       # Caches ~/.cargo/registry, ~/.cargo/git and both workspaces' target/
       # dirs. The key hashes every Cargo.toml/Cargo.lock and the toolchain, so
@@ -36,7 +37,7 @@ jobs:
         run: cargo clippy -p anchorpoint-utils -p anchorpoint-security-registry -p event-hub --all-targets --all-features -- -D warnings
 
       - name: Build (wasm32)
-        run: cargo build --target wasm32v1-none --release
+        run: cargo build --workspace --target wasm32v1-none --release
 
       - name: Install binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
@@ -46,11 +47,15 @@ jobs:
           chmod +x tools/optimize-wasm.sh
           ./tools/optimize-wasm.sh target/wasm32v1-none/release
 
-      - uses: taiki-e/install-action@v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit@0.21.0
 
-      - name: Install Scout system dependencies
+      - name: Verify cargo-audit installation
+        run: cargo audit --version
+
+      - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
 
       - name: Audit Rust dependencies (cargo-audit)
@@ -98,9 +103,13 @@ jobs:
             contracts -> target
           cache-on-failure: true
 
-      - uses: taiki-e/install-action@v2
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants
+
+      - name: Verify cargo-mutants installation
+        run: cargo mutants --version
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
@@ -129,9 +138,13 @@ jobs:
         with:
           workspaces: contracts
 
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants
+
+      - name: Verify cargo-mutants installation
+        run: cargo mutants --version
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
