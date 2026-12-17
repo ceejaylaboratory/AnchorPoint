@@ -170,7 +170,11 @@ impl FlashLoanProvider {
         }
     }
 
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the emergency circuit-breaker registry consulted by
+    /// [`FlashLoanProvider::check_not_paused`]. Admin-only: the registry decides
+    /// whether lending is halted, so an unauthenticated setter could install one
+    /// that never trips and disable the breaker.
+    pub fn set_security_registry(env: Env, caller: Address, registry: Address) {
         if env
             .storage()
             .instance()
@@ -178,9 +182,14 @@ impl FlashLoanProvider {
         {
             panic!("already set");
         }
-        if let Some(admin) = env.storage().instance().get::<_, Address>(&DataKey::Admin) {
-            admin.require_auth();
-        }
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        caller.require_auth();
+        assert!(caller == admin, "only admin can set security registry");
+
         env.storage()
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
@@ -189,7 +198,7 @@ impl FlashLoanProvider {
             .instance()
             .set(&DataKey::SecurityRegistry, &registry);
         env.events()
-            .publish((symbol_short!("sec_reg"),), registry);
+            .publish((symbol_short!("sec_reg"),), (admin, registry));
     }
 
     /// Set the fee basis points for flash loans.

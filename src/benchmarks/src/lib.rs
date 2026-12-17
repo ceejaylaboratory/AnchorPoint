@@ -75,7 +75,8 @@ mod tests {
         env.mock_all_auths();
         let contract_id = env.register(SnapshotStaking, ());
         let client = SnapshotStakingClient::new(&env, &contract_id);
-        client.initialize();
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
 
         let stakers: std::vec::Vec<Address> = (0..1_000)
             .map(|_| Address::generate(&env))

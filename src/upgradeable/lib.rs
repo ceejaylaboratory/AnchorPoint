@@ -44,7 +44,20 @@ pub struct UpgradeableContract;
 #[allow(deprecated)]
 #[contractimpl]
 impl UpgradeableContract {
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the security registry consulted before an upgrade executes.
+    /// Restricted to a member of the admin multi-sig: a registry chosen by an
+    /// outsider could force every upgrade to pass (or to fail).
+    pub fn set_security_registry(env: Env, caller: Address, registry: Address) {
+        caller.require_auth();
+        let admin_list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminList)
+            .expect("not initialized");
+        if !admin_list.iter().any(|a| a == caller) {
+            panic!("caller is not an administrator");
+        }
+
         if env
             .storage()
             .instance()
@@ -56,7 +69,7 @@ impl UpgradeableContract {
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
         env.events()
-            .publish((soroban_sdk::symbol_short!("sec_reg"),), registry);
+            .publish((soroban_sdk::symbol_short!("sec_reg"),), (caller, registry));
     }
 
     /// Initializes the contract with the given multi-sig admin list (5 addresses).
@@ -611,6 +624,34 @@ mod test {
     }
 
     // ── Schema version tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_set_security_registry_rejects_non_admin() {
+        let (env, client, admin_list) = setup_contract();
+        let stranger = Address::generate(&env);
+        let registry = Address::generate(&env);
+
+        assert!(!admin_list.iter().any(|a| a == stranger));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.set_security_registry(&stranger, &registry);
+        }));
+        assert!(result.is_err(), "only multi-sig admins may wire the registry");
+        let written = env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .has(&soroban_sdk::symbol_short!("sec_reg"))
+        });
+        assert!(!written);
+    }
+
+    #[test]
+    fn test_set_security_registry_requires_admin_auth() {
+        let (env, client, admin_list) = setup_contract();
+        env.mock_auths(&[]);
+        assert!(client
+            .try_set_security_registry(&admin_list.get(0).unwrap(), &Address::generate(&env))
+            .is_err());
+    }
 
     #[test]
     fn test_schema_version_initial() {

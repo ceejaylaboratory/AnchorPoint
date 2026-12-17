@@ -92,7 +92,24 @@ pub struct StakingContract;
 #[allow(deprecated)]
 #[contractimpl]
 impl StakingContract {
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Registers the emergency circuit-breaker contract consulted by the pause
+    /// checks. Restricted to the admin recorded by `initialize`: whoever controls
+    /// this address controls whether `stake`/`withdraw`/`claim` observe a paused
+    /// system, so an unauthenticated setter could point the contract at a registry
+    /// that always reports "not paused".
+    pub fn set_security_registry(
+        env: soroban_sdk::Env,
+        caller: soroban_sdk::Address,
+        registry: soroban_sdk::Address,
+    ) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("initialize before setting the security registry");
+        caller.require_auth();
+        assert!(caller == admin, "only admin can set security registry");
+
         if env
             .storage()
             .instance()
@@ -103,7 +120,8 @@ impl StakingContract {
         env.storage()
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
-        env.events().publish((symbol_short!("sec_reg"),), registry);
+        env.events()
+            .publish((symbol_short!("sec_reg"),), (admin, registry));
     }
 
     pub fn initialize(
@@ -933,14 +951,14 @@ mod tests {
 
     #[test]
     fn test_pause_functionality() {
-        let (env, client, _admin, _token_id) = setup();
+        let (env, client, admin, _token_id) = setup();
         let user = Address::generate(&env);
 
         let registry_id = env.register(MockRegistry, ());
         let registry_client = MockRegistryClient::new(&env, &registry_id);
         registry_client.set_paused(&true);
 
-        client.set_security_registry(&registry_id);
+        client.set_security_registry(&admin, &registry_id);
 
         assert_eq!(
             client.try_stake(&user, &100, &0),
@@ -1008,10 +1026,46 @@ mod tests {
     #[test]
     #[should_panic(expected = "already set")]
     fn test_set_registry_twice_panics() {
-        let (env, client, _admin, _token_id) = setup();
+        let (env, client, admin, _token_id) = setup();
         let registry_id = env.register(MockRegistry, ());
-        client.set_security_registry(&registry_id);
-        client.set_security_registry(&registry_id);
+        client.set_security_registry(&admin, &registry_id);
+        client.set_security_registry(&admin, &registry_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "only admin can set security registry")]
+    fn test_set_registry_rejects_non_admin() {
+        let (env, client, _admin, _token_id) = setup();
+        let stranger = Address::generate(&env);
+        let registry_id = env.register(MockRegistry, ());
+        client.set_security_registry(&stranger, &registry_id);
+    }
+
+    #[test]
+    fn test_set_registry_requires_caller_auth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(StakingContract, ());
+        let client = StakingContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        client.initialize(&admin, &token_id, &BASE_RATE, &1000);
+
+        // Auth for the admin is not mocked: the privileged write must revert.
+        env.mock_auths(&[]);
+        let registry_id = env.register(MockRegistry, ());
+        assert!(client
+            .try_set_security_registry(&admin, &registry_id)
+            .is_err());
+        let registry_written = env.as_contract(&id, || {
+            env.storage()
+                .instance()
+                .has(&soroban_sdk::symbol_short!("sec_reg"))
+        });
+        assert!(!registry_written);
     }
 
     #[test]

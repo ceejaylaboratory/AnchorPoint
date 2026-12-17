@@ -1199,4 +1199,55 @@ mod tests {
         // Second call must panic with "admin already set".
         client.initialize_admin(&admin);
     }
+    #[test]
+    #[should_panic(expected = "only admin can set security registry")]
+    fn test_set_security_registry_rejects_non_admin() {
+        let env = Env::default();
+        let (_provider_id, _token_id, _admin, client) = setup_with_admin(&env);
+        let stranger = Address::generate(&env);
+        client.set_security_registry(&stranger, &Address::generate(&env));
+    }
+
+    #[test]
+    fn test_set_security_registry_requires_admin_auth() {
+        let env = Env::default();
+        let (_provider_id, _token_id, admin, client) = setup_with_admin(&env);
+
+        env.mock_auths(&[]);
+        assert!(client
+            .try_set_security_registry(&admin, &Address::generate(&env))
+            .is_err());
+    }
+
+    #[test]
+    fn test_set_security_registry_reverts_before_admin_is_set() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(FlashLoanProvider, ());
+        let client = FlashLoanProviderClient::new(&env, &contract_id);
+
+        assert!(client
+            .try_set_security_registry(
+                &Address::generate(&env),
+                &Address::generate(&env)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn test_admin_can_set_security_registry() {
+        let env = Env::default();
+        let (provider_id, _token_id, admin, client) = setup_with_admin(&env);
+        let registry = Address::generate(&env);
+
+        client.set_security_registry(&admin, &registry);
+
+        let stored: Address = env.as_contract(&provider_id, || {
+            env.storage()
+                .instance()
+                .get(&soroban_sdk::symbol_short!("sec_reg"))
+                .unwrap()
+        });
+        assert_eq!(stored, registry);
+    }
 }
