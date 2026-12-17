@@ -1,0 +1,56 @@
+name: Security Report
+description: Report a security vulnerability (private disclosure required)
+title: "[Security]: "
+labels: ["security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## ⚠️ STOP — Do not report security vulnerabilities in public issues
+
+        Public issues are visible to everyone and can put users at risk. **Do not include vulnerability details, proof-of-concept code, or exploit information in this issue.**
+
+        Please report security vulnerabilities privately through one of the following channels:
+
+        - **GitHub Security Advisories (preferred):** [Report a vulnerability](https://github.com/OWNER/REPO/security/advisories/new)
+        - **Security policy:** See [SECURITY.md](../../SECURITY.md) for our full disclosure process and contact details.
+
+        If you have already disclosed the vulnerability privately and been asked to open a tracking issue, you may continue below. Otherwise, please close this issue and use the private channels above.
+  - type: checkboxes
+    attributes:
+      label: Private disclosure confirmation
+      description: Confirm that you have already disclosed this vulnerability privately before submitting this issue.
+      options:
+        - label: I have already reported this vulnerability privately via GitHub Security Advisories or the process in SECURITY.md.
+          required: true
+  - type: input
+    id: advisory-link
+    attributes:
+      label: Private advisory reference (optional)
+      description: Link or ID of the private security advisory, if one exists.
+      placeholder: "GHSA-xxxx-xxxx-xxxx"
+    validations:
+      required: false
+  - type: input
+    id: affected-component
+    attributes:
+      label: Affected component (optional)
+      description: Only fill this in if the vulnerability has already been disclosed privately.
+      placeholder: "e.g. authentication module, API endpoint, dependency name"
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact summary (optional)
+      description: A high-level, non-sensitive summary of the impact. Only fill this in if the vulnerability has already been disclosed privately. Do not include exploit details.
+      placeholder: "Describe the potential impact without revealing sensitive details."
+    validations:
+      required: false
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context (optional)
+      description: Any other non-sensitive context relevant to tracking this issue.
+    validations:
+      required: false

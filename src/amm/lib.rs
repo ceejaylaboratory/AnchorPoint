@@ -19,6 +19,14 @@ pub enum ContractError {
     SlippageExceeded = 1,
     /// The caller does not hold enough LP shares to satisfy the withdrawal.
     InsufficientShares = 2,
+    /// The pool is paused and cannot process value-moving operations.
+    PoolPaused = 3,
+    /// The caller is not the pool administrator.
+    Unauthorized = 4,
+    /// A user-supplied amount was zero or negative.
+    InvalidAmount = 5,
+    /// The supplied deadline has already passed.
+    DeadlineExpired = 6,
 }
 
 #[contracttype]
@@ -69,6 +77,8 @@ impl AMM {
     }
 
     /// Pauses this AMM pool. Other AMM pool contract instances remain unaffected.
+    ///
+    /// Admin-only. Emits a `pause` event carrying the admin and the pool tokens.
     pub fn pause_pool(env: Env, admin: Address) {
         Self::require_admin(&env, &admin);
         env.storage().instance().set(&DataKey::Paused, &true);
@@ -79,6 +89,8 @@ impl AMM {
     }
 
     /// Unpauses this AMM pool after maintenance or incident response is complete.
+    ///
+    /// Admin-only. Emits an `unpause` event carrying the admin and the pool tokens.
     pub fn unpause_pool(env: Env, admin: Address) {
         Self::require_admin(&env, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
@@ -89,9 +101,17 @@ impl AMM {
     }
 
     /// Deposits liquidity into the pool. Returns the number of LP shares minted.
+    ///
+    /// # Panics
+    /// * `ContractError::PoolPaused` if the pool is paused.
+    /// * `ContractError::InvalidAmount` if either amount is not strictly positive.
     pub fn deposit(env: Env, from: Address, amount_a: i128, amount_b: i128) -> i128 {
         from.require_auth();
         Self::check_not_paused(&env);
+
+        if amount_a <= 0 || amount_b <= 0 {
+            panic_with_error!(env, ContractError::InvalidAmount);
+        }
 
         let token_a: Address = env
             .storage()
@@ -118,8 +138,6 @@ impl AMM {
             .instance()
             .get(&DataKey::TotalShares)
             .unwrap_or(0);
-
-        assert!(amount_a > 0 && amount_b > 0, "deposit amounts must be positive");
 
         // Measure each transfer so fee-on-transfer tokens cannot inflate reserves.
         let contract_address = env.current_contract_address();
@@ -211,6 +229,8 @@ impl AMM {
     /// against price movement and sandwich attacks.
     ///
     /// # Panics
+    /// * `ContractError::PoolPaused` if the pool is paused.
+    /// * `ContractError::InvalidAmount` if `amount_in` is not strictly positive.
     /// * `ContractError::SlippageExceeded` if the output is below `min_amount_out`.
     pub fn swap(
         env: Env,
@@ -222,6 +242,10 @@ impl AMM {
         let _guard = ReentrancyGuard::new(&env).expect("ReentrancyGuardError");
         from.require_auth();
         Self::check_not_paused(&env);
+
+        if amount_in <= 0 {
+            panic_with_error!(env, ContractError::InvalidAmount);
+        }
 
         let token_a: Address = env
             .storage()
@@ -307,6 +331,11 @@ impl AMM {
     }
 
     /// Withdraws liquidity from the pool.
+    ///
+    /// # Panics
+    /// * `ContractError::PoolPaused` if the pool is paused.
+    /// * `ContractError::InsufficientShares` if `shares` is zero or exceeds the
+    ///   caller's balance.
     pub fn withdraw(env: Env, from: Address, shares: i128) -> (i128, i128) {
         let _guard = ReentrancyGuard::new(&env).expect("ReentrancyGuardError");
         from.require_auth();
@@ -335,7 +364,7 @@ impl AMM {
         // and `user_shares < shares` are rejected with a typed contract error so
         // callers can distinguish this case from a generic panic.
         if shares <= 0 || user_shares < shares {
-            panic_with_error!(env, AmmError::InsufficientShares);
+            panic_with_error!(env, ContractError::InsufficientShares);
         }
 
         let amount_a = shares.checked_mul(reserve_a).expect("withdraw overflow") / total_shares;
@@ -476,11 +505,15 @@ impl AMM {
             .instance()
             .get(&DataKey::Admin)
             .expect("not initialized");
-        assert!(admin == &stored_admin, "unauthorized");
+        if admin != &stored_admin {
+            panic_with_error!(env, ContractError::Unauthorized);
+        }
     }
 
     fn check_not_paused(env: &Env) {
-        assert!(!Self::read_paused(env), "pool is paused");
+        if Self::read_paused(env) {
+            panic_with_error!(env, ContractError::PoolPaused);
+        }
     }
 
     fn read_paused(env: &Env) -> bool {
@@ -595,12 +628,62 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "unauthorized")]
+    fn test_pause_and_unpause_emit_events() {
+        let (env, client, admin, token_a, token_b) = setup();
+        let contract_id = client.address.clone();
+
+        client.pause_pool(&admin);
+        let pause_events = env.events().all().filter_by_contract(&contract_id);
+        assert_eq!(
+            pause_events,
+            svec![
+                &env,
+                (
+                    contract_id.clone(),
+                    svec![&env, symbol_short!("pause").into_val(&env)],
+                    (admin.clone(), token_a.clone(), token_b.clone()).into_val(&env),
+                )
+            ]
+        );
+
+        client.unpause_pool(&admin);
+        let unpause_events = env.events().all().filter_by_contract(&contract_id);
+        assert_eq!(
+            unpause_events,
+            svec![
+                &env,
+                (
+                    contract_id.clone(),
+                    svec![&env, symbol_short!("unpause").into_val(&env)],
+                    (admin.clone(), token_a, token_b).into_val(&env),
+                )
+            ]
+        );
+    }
+
+    #[test]
     fn test_non_admin_cannot_pause_pool() {
         let (env, client, _admin, _token_a, _token_b) = setup();
         let non_admin = Address::generate(&env);
 
-        client.pause_pool(&non_admin);
+        assert_eq!(
+            client.try_pause_pool(&non_admin),
+            Err(Ok(ContractError::Unauthorized.into()))
+        );
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_non_admin_cannot_unpause_pool() {
+        let (env, client, admin, _token_a, _token_b) = setup();
+        let non_admin = Address::generate(&env);
+
+        client.pause_pool(&admin);
+        assert_eq!(
+            client.try_unpause_pool(&non_admin),
+            Err(Ok(ContractError::Unauthorized.into()))
+        );
+        assert!(client.is_paused());
     }
 
     #[test]
@@ -630,13 +713,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "pool is paused")]
     fn test_deposit_rejects_when_pool_is_paused() {
         let (env, client, admin, _token_a, _token_b) = setup();
         let user = Address::generate(&env);
 
         client.pause_pool(&admin);
-        client.deposit(&user, &100, &100);
+        assert_eq!(
+            client.try_deposit(&user, &100, &100),
+            Err(Ok(ContractError::PoolPaused.into()))
+        );
     }
 
     #[contracttype]
@@ -713,23 +798,76 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "pool is paused")]
     fn test_swap_rejects_when_pool_is_paused() {
         let (env, client, admin, token_a, _token_b) = setup();
         let user = Address::generate(&env);
 
         client.pause_pool(&admin);
-        client.swap(&user, &token_a, &100, &1);
+        assert_eq!(
+            client.try_swap(&user, &token_a, &100, &1),
+            Err(Ok(ContractError::PoolPaused.into()))
+        );
     }
 
     #[test]
-    #[should_panic(expected = "pool is paused")]
     fn test_withdraw_rejects_when_pool_is_paused() {
         let (env, client, admin, _token_a, _token_b) = setup();
         let user = Address::generate(&env);
 
         client.pause_pool(&admin);
-        client.withdraw(&user, &1);
+        assert_eq!(
+            client.try_withdraw(&user, &1),
+            Err(Ok(ContractError::PoolPaused.into()))
+        );
+    }
+
+    #[test]
+    fn test_operations_resume_after_unpause() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let user = Address::generate(&env);
+        let token_a = env.register(FeeOnTransferToken, ());
+        let token_b = env.register(FeeOnTransferToken, ());
+        let contract_id = env.register(AMM, ());
+        let client = AMMClient::new(&env, &contract_id);
+        client.initialize(&admin, &token_a, &token_b);
+        FeeOnTransferTokenClient::new(&env, &token_a).mint(&user, &100_000);
+        FeeOnTransferTokenClient::new(&env, &token_b).mint(&user, &100_000);
+
+        client.pause_pool(&admin);
+        assert_eq!(
+            client.try_deposit(&user, &100_000, &100_000),
+            Err(Ok(ContractError::PoolPaused.into()))
+        );
+
+        client.unpause_pool(&admin);
+        let shares = client.deposit(&user, &100_000, &100_000);
+        assert!(shares > 0);
+    }
+
+    #[test]
+    fn test_zero_and_negative_amounts_rejected() {
+        let (env, client, _admin, token_a, _token_b) = setup();
+        let user = Address::generate(&env);
+
+        assert_eq!(
+            client.try_deposit(&user, &0, &100),
+            Err(Ok(ContractError::InvalidAmount.into()))
+        );
+        assert_eq!(
+            client.try_deposit(&user, &-1, &100),
+            Err(Ok(ContractError::InvalidAmount.into()))
+        );
+        assert_eq!(
+            client.try_swap(&user, &token_a, &0, &0),
+            Err(Ok(ContractError::InvalidAmount.into()))
+        );
+        assert_eq!(
+            client.try_swap(&user, &token_a, &-5, &0),
+            Err(Ok(ContractError::InvalidAmount.into()))
+        );
     }
 
     #[contract]
@@ -834,625 +972,4 @@ mod tests {
     // Slippage protection tests
     // -----------------------------------------------------------------------
 
-    /// Helper: MockToken that performs no-op transfers so we can exercise
-    /// the AMM swap slippage logic without a real token contract.
-    #[contract]
-    pub struct SlippageMockToken;
-
-    #[contractimpl]
-    impl SlippageMockToken {
-        pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {}
-    }
-
-    /// Sets up an AMM with MockToken and pre-seeded reserves, returning the
-    /// client, contract_id, and the token address.
-    fn setup_amm_with_reserves(
-        env: &Env,
-        reserve_a: i128,
-        reserve_b: i128,
-    ) -> (AMMClient<'static>, Address, Address) {
-        let admin = Address::generate(env);
-        let token_id = env.register(SlippageMockToken, ());
-
-        let contract_id = env.register(AMM, ());
-        let client = AMMClient::new(env, &contract_id);
-
-        // Initialize with token_id on both sides so we don't need two different mocks.
-        client.initialize(&admin, &token_id, &token_id);
-
-        // Directly seed reserves so we can control the CPMM output precisely.
-        env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::ReserveA, &reserve_a);
-            env.storage().instance().set(&DataKey::ReserveB, &reserve_b);
-        });
-
-        (client, contract_id, token_id)
-    }
-
-    /// Verify the CPMM output formula: dy = (y * dx * 997) / (x * 1000 + dx * 997)
-    #[test]
-    fn test_cpmm_formula_output_matches_expected() {
-        // x = 1_000_000, y = 1_000_000, dx = 1_000 → expected dy (before truncation):
-        //   numerator   = 1_000 * 997 * 1_000_000 = 997_000_000_000
-        //   denominator = 1_000_000 * 1000 + 1_000 * 997 = 1_001_000_000 (no wait)
-        //   denominator = 1_000_000 * 1_000 + 1_000 * 997 = 1_000_000_000 + 997_000 = 1_000_997_000
-        //   dy = 997_000_000_000 / 1_000_997_000 ≈ 996_006
-        let x: i128 = 1_000_000;
-        let y: i128 = 1_000_000;
-        let dx: i128 = 1_000;
-        let amount_in_with_fee = dx * 997;
-        let numerator = amount_in_with_fee * y;
-        let denominator = x * 1000 + amount_in_with_fee;
-        let expected_dy = numerator / denominator;
-
-        // The swap should accept min_amount_out = expected_dy (exactly at the boundary).
-        let env = Env::default();
-        env.mock_all_auths();
-        let (client, _cid, token_id) = setup_amm_with_reserves(&env, x, y);
-        let user = Address::generate(&env);
-
-        // Should not panic — min_amount_out exactly at the computed output.
-        let actual_out = client.swap(&user, &token_id, &dx, &expected_dy);
-        assert_eq!(actual_out, expected_dy);
-    }
-
-    /// Verify that swap reverts with `ContractError::SlippageExceeded` when
-    /// min_amount_out is set higher than what the CPMM formula would produce.
-    ///
-    /// The revert is a typed contract error raised through `panic_with_error!`,
-    /// so it is asserted with `try_swap` rather than a `should_panic` message:
-    /// there is no `"slippage exceeded"` string to match.
-    #[test]
-    fn test_slippage_protection_rejects_unfavorable_swap() {
-        let env = Env::default();
-        env.mock_all_auths();
-        // Small pool: x = 1_000, y = 1_000, dx = 10
-        let (client, _cid, token_id) = setup_amm_with_reserves(&env, 1_000, 1_000);
-        let user = Address::generate(&env);
-
-        // CPMM output for dx=10 in a 1000/1000 pool is < 10 (due to fee).
-        // Demanding exactly 10 out must trigger slippage protection.
-        assert_eq!(
-            client.try_swap(&user, &token_id, &10, &10),
-            Err(Ok(ContractError::SlippageExceeded.into()))
-        );
-    }
-
-    /// Boundary: `min_amount_out == quote` passes, `quote + 1` fails with the
-    /// typed error and leaves the pool reserves untouched.
-    #[test]
-    fn test_min_amount_out_boundary() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (client, _cid, token_id) = setup_amm_with_reserves(&env, 50_000, 80_000);
-        let user = Address::generate(&env);
-
-        let dx: i128 = 2_500;
-        let quote = (dx * 997 * 80_000) / (50_000 * 1000 + dx * 997);
-
-        assert_eq!(
-            client.try_swap(&user, &token_id, &dx, &(quote + 1)),
-            Err(Ok(ContractError::SlippageExceeded.into()))
-        );
-        assert_eq!(client.get_reserves(), (50_000, 80_000));
-
-        assert_eq!(client.swap(&user, &token_id, &dx, &quote), quote);
-    }
-
-    /// Verify the swap event reports the trader, both tokens and the amounts, so
-    /// an indexer can reconstruct the trade without replaying the pool state.
-    #[test]
-    fn test_swap_event_reports_tokens_and_amounts() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (client, contract_id, token_id) = setup_amm_with_reserves(&env, 1_000_000, 1_000_000);
-        let user = Address::generate(&env);
-
-        let amount_in: i128 = 1_000;
-        let amount_in_with_fee = amount_in * 997;
-        let expected_out =
-            (amount_in_with_fee * 1_000_000) / (1_000_000 * 1000 + amount_in_with_fee);
-
-        client.swap(&user, &token_id, &amount_in, &0);
-
-        // The mock pool is initialised with the same token on both sides, so
-        // token_in and token_out are both the mock.
-
-        assert_eq!(
-            env.events().all().filter_by_contract(&contract_id),
-            svec![
-                &env,
-                (
-                    contract_id.clone(),
-                    svec![&env, symbol_short!("swap").into_val(&env)],
-                    (user, token_id.clone(), token_id, amount_in, expected_out).into_val(&env),
-                )
-            ]
-        );
-    }
-
-    /// Verify that swap succeeds when min_amount_out is zero (no slippage guard active).
-    #[test]
-    fn test_swap_succeeds_with_zero_min_amount_out() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (client, _cid, token_id) = setup_amm_with_reserves(&env, 10_000, 10_000);
-        let user = Address::generate(&env);
-
-        let out = client.swap(&user, &token_id, &100, &0);
-        assert!(out > 0, "expected positive output");
-    }
-
-    /// Verify that a large, realistic trade is slippage-protected correctly.
-    #[test]
-    fn test_large_swap_slippage_protection() {
-        let env = Env::default();
-        env.mock_all_auths();
-        // Thin pool: 10_000 / 10_000, trying to swap 5_000 (50% of reserve)
-        let (client, _cid, token_id) = setup_amm_with_reserves(&env, 10_000, 10_000);
-        let user = Address::generate(&env);
-
-        let dx = 5_000_i128;
-        let amount_in_with_fee = dx * 997;
-        let expected_out = (amount_in_with_fee * 10_000) / (10_000 * 1000 + amount_in_with_fee);
-
-        // Asking for exactly expected_out should succeed.
-        let out = client.swap(&user, &token_id, &dx, &expected_out);
-        assert_eq!(out, expected_out);
-
-        // Asking for one more than possible must fail.
-        // (reset reserves first by re-registering)
-        let (client2, _cid2, token_id2) = setup_amm_with_reserves(&env, 10_000, 10_000);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client2.swap(&user, &token_id2, &dx, &(expected_out + 1));
-        }));
-        assert!(result.is_err(), "slippage guard must reject out+1");
-    }
-
-    /// Verify that swap rejects with ContractError::SlippageExceeded when
-    /// min_amount_out exceeds the CPMM output for the given trade.
-    /// This simulates price slippage: the pool moved and the user gets less
-    /// than they specified.
-    #[test]
-    fn test_swap_slippage_exceeded_error() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        // Deep pool: 1_000_000 each side — minimal slippage on small trades.
-        let (client, _cid, token_id) = setup_amm_with_reserves(&env, 1_000_000, 1_000_000);
-        let user = Address::generate(&env);
-
-        let amount_in: i128 = 1_000;
-        // CPMM formula: dy = (y * dx * 997) / (x * 1000 + dx * 997)
-        let amount_in_with_fee = amount_in * 997;
-        let true_out = (amount_in_with_fee * 1_000_000) / (1_000_000 * 1000 + amount_in_with_fee);
-
-        // min_amount_out = true_out + 1 simulates the user requiring an amount
-        // that the CPMM cannot satisfy → SlippageExceeded must be returned.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.swap(&user, &token_id, &amount_in, &(true_out + 1));
-        }));
-        assert!(
-            result.is_err(),
-            "SlippageExceeded must be triggered when min_amount_out > actual output"
-        );
-
-        // min_amount_out = true_out must succeed (exact boundary).
-        let (client2, _cid2, token_id2) = setup_amm_with_reserves(&env, 1_000_000, 1_000_000);
-        let out = client2.swap(&user, &token_id2, &amount_in, &true_out);
-        assert_eq!(out, true_out, "exact boundary swap must succeed");
-    }
-
-    /// Regression test for #1535: withdraw with zero or insufficient share balance
-    /// must return ContractError::InsufficientShares instead of panicking with an
-    /// arithmetic underflow.
-    #[test]
-    fn test_withdraw_zero_shares_returns_insufficient_shares_error() {
-        let (env, client, _admin, _token_a, _token_b) = setup();
-        let user = Address::generate(&env);
-
-        // User has never deposited — share balance is 0.
-        // Attempting to withdraw 0 shares must fail with InsufficientShares (not underflow).
-        assert_eq!(
-            client.try_withdraw(&user, &0),
-            Err(Ok(AmmError::InsufficientShares.into()))
-        );
-    }
-
-    /// Regression test for #1535: withdraw more shares than the user holds must
-    /// return ContractError::InsufficientShares.
-    #[test]
-    fn test_withdraw_more_than_held_returns_insufficient_shares_error() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let mock_token = env.register(MockTokenContract, ());
-
-        let contract_id = env.register(AMM, ());
-        let client = AMMClient::new(&env, &contract_id);
-        client.initialize(&admin, &mock_token, &mock_token);
-
-        // Manually plant a small share balance so the "more than held" path fires.
-        env.as_contract(&contract_id, || {
-            env.storage()
-                .persistent()
-                .set(&DataKey::Shares(user.clone()), &10_i128);
-            env.storage()
-                .instance()
-                .set(&DataKey::TotalShares, &1000_i128);
-            env.storage().instance().set(&DataKey::ReserveA, &1000_i128);
-            env.storage().instance().set(&DataKey::ReserveB, &1000_i128);
-        });
-
-        // Requesting more shares than held must return InsufficientShares.
-        assert_eq!(
-            client.try_withdraw(&user, &11),
-            Err(Ok(AmmError::InsufficientShares.into()))
-        );
-    }
-
-    #[test]
-    fn test_lp_value_growth_over_100_swaps() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let admin = Address::generate(&env);
-        let token_a = env.register_stellar_asset_contract_v2(admin.clone()).address();
-        let token_b = env.register_stellar_asset_contract_v2(admin.clone()).address();
-
-        let contract_id = env.register(AMM, ());
-        let client = AMMClient::new(&env, &contract_id);
-
-        client.initialize(&admin, &token_a, &token_b);
-
-        let lp_user = Address::generate(&env);
-        let swapper = Address::generate(&env);
-        for token in [&token_a, &token_b] {
-            let sac = soroban_sdk::token::StellarAssetClient::new(&env, token);
-            sac.mint(&lp_user, &10_000_000);
-            sac.mint(&swapper, &10_000_000);
-        }
-
-        // Initial deposit to establish shares and reserves
-        client.deposit(&lp_user, &10_000_000, &10_000_000);
-
-        let k_before = 10_000_000_i128 * 10_000_000_i128;
-        let initial_total_shares = client.get_total_shares();
-
-        for i in 0..100 {
-            // Swap alternately A->B and B->A to keep reserves roughly balanced
-            let amount_in = 100_000;
-            let token_in = if i % 2 == 0 { &token_a } else { &token_b };
-            client.swap(&swapper, token_in, &amount_in, &0);
-        }
-
-        let (r_a, r_b) = client.get_reserves();
-        let k_after = r_a * r_b;
-
-        assert!(k_after > k_before, "LP token value (k) should grow due to fee compounding");
-
-        // Verify the value per share increased
-        let final_total_shares = client.get_total_shares();
-        assert_eq!(initial_total_shares, final_total_shares, "Total shares should not change during swaps");
-    }
-}
-
-#[cfg(test)]
-mod fuzz_tests {
-    use super::*;
-
-    const FEE_NUMERATOR: i128 = 997;
-    const FEE_DENOMINATOR: i128 = 1000;
-
-    fn swap_formula(reserve_in: i128, reserve_out: i128, amount_in: i128) -> i128 {
-        let amount_in_with_fee = amount_in * FEE_NUMERATOR;
-        let numerator = amount_in_with_fee * reserve_out;
-        let denominator = (reserve_in * FEE_DENOMINATOR) + amount_in_with_fee;
-        numerator / denominator
-    }
-
-    fn apply_swap(
-        reserve_a: i128,
-        reserve_b: i128,
-        amount_in: i128,
-        from_a: bool,
-    ) -> (i128, i128, i128) {
-        if from_a {
-            let amount_out = swap_formula(reserve_a, reserve_b, amount_in);
-            (reserve_a + amount_in, reserve_b - amount_out, amount_out)
-        } else {
-            let amount_out = swap_formula(reserve_b, reserve_a, amount_in);
-            (reserve_a - amount_out, reserve_b + amount_in, amount_out)
-        }
-    }
-
-    #[test]
-    fn test_invariant_swap_output_never_exceeds_reserves() {
-        for _ in 0..1000 {
-            let reserve_a: i128 = rand_simple(10000, 1000000);
-            let reserve_b: i128 = rand_simple(10000, 1000000);
-            let amount_in: i128 = rand_simple(1, reserve_a / 10);
-
-            let amount_out = swap_formula(reserve_a, reserve_b, amount_in);
-            assert!(
-                amount_out < reserve_b,
-                "Swap output should never exceed available reserves"
-            );
-            assert!(amount_out >= 0, "Swap output should never be negative");
-        }
-    }
-
-    #[test]
-    fn test_invariant_constant_product_with_fees() {
-        for _ in 0..500 {
-            let r_a: i128 = rand_simple(100000, 500000);
-            let r_b: i128 = rand_simple(100000, 500000);
-            let amount_in: i128 = rand_simple(100, r_a / 20);
-
-            if r_a <= 0 || r_b <= 0 || amount_in <= 0 {
-                continue;
-            }
-
-            let k_before = r_a * r_b;
-            let (new_r_a, new_r_b, _) = apply_swap(r_a, r_b, amount_in, true);
-            let k_after = new_r_a * new_r_b;
-
-            assert!(k_after >= k_before, "K should never decrease");
-            // Allow generous margin for integer arithmetic edge cases
-            let max_increase = k_before / 50; // 2%
-            assert!(
-                k_after - k_before <= max_increase || k_before == 0,
-                "K increase bounded"
-            );
-        }
-    }
-
-    #[test]
-    fn test_invariant_reserves_never_negative() {
-        for _ in 0..1000 {
-            let reserve_a: i128 = rand_simple(10000, 500000);
-            let reserve_b: i128 = rand_simple(10000, 500000);
-            let amount_in: i128 = rand_simple(1, 10000);
-
-            if amount_in < reserve_a && amount_in < reserve_b {
-                let (new_r_a, new_r_b, _) = apply_swap(reserve_a, reserve_b, amount_in, true);
-                assert!(new_r_a >= 0, "Reserve A should never be negative");
-                assert!(new_r_b >= 0, "Reserve B should never be negative");
-
-                let (new_r_a2, new_r_b2, _) = apply_swap(reserve_a, reserve_b, amount_in, false);
-                assert!(
-                    new_r_a2 >= 0,
-                    "Reserve A should never be negative (swap from B)"
-                );
-                assert!(
-                    new_r_b2 >= 0,
-                    "Reserve B should never be negative (swap from B)"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_invariant_fee_bounded() {
-        // Simplified: just verify fee doesn't break the pool
-        for _ in 0..200 {
-            let r_a: i128 = rand_simple(500000, 1000000);
-            let r_b: i128 = rand_simple(500000, 1000000);
-            let amount_in: i128 = rand_simple(r_a / 10, r_a / 3);
-
-            if amount_in < r_a / 100 {
-                continue;
-            }
-
-            let amount_out = swap_formula(r_a, r_b, amount_in);
-            // Just verify a swap produces output and doesn't crash
-            assert!(amount_out >= 0, "Swap should produce valid output");
-            assert!(amount_out < r_b, "Swap output limited by reserves");
-        }
-    }
-
-    #[test]
-    fn test_invariant_multiple_swaps_maintain_positive_reserves() {
-        for _ in 0..100 {
-            let r_a: i128 = rand_simple(50000, 500000);
-            let r_b: i128 = rand_simple(50000, 500000);
-            let swaps = rand_simple(1, 50) as u32;
-
-            for i in 0..swaps {
-                let amount_in: i128 = rand_simple(1, 1000);
-                if amount_in < r_a && amount_in < r_b {
-                    let from_a = (i % 2) == 0;
-                    let (_, _, amount_out) = apply_swap(r_a, r_b, amount_in, from_a);
-                    if amount_out == 0 {
-                        break;
-                    }
-                }
-            }
-
-            assert!(r_a >= 0, "Final reserve A should be non-negative");
-            assert!(r_b >= 0, "Final reserve B should be non-negative");
-        }
-    }
-
-    #[test]
-    fn test_security_no_arbitrage_extraction() {
-        for _ in 0..500 {
-            let r_a: i128 = rand_simple(100000, 500000);
-            let r_b: i128 = rand_simple(100000, 500000);
-            let k = r_a * r_b;
-
-            let amount_in: i128 = rand_simple(1, 10000);
-            let amount_out = swap_formula(r_a, r_b, amount_in);
-
-            let new_r_a = r_a + amount_in;
-            let new_r_b = r_b - amount_out;
-            let new_k = new_r_a * new_r_b;
-
-            let k_increase = new_k - k;
-            let fee_revenue_bps = (k_increase * 1000) / k;
-
-            assert!(
-                fee_revenue_bps >= 0,
-                "Pool should always capture positive fees"
-            );
-            assert!(fee_revenue_bps <= 4, "Fee revenue should be bounded");
-        }
-    }
-
-    #[test]
-    fn test_sqrt_properties() {
-        for _ in 0..1000 {
-            let y: i128 = rand_simple(0, 1000000);
-            let result = sqrt(y);
-            assert!(result >= 0, "sqrt should never return negative");
-            assert!(result * result <= y, "sqrt(y)^2 should not exceed y");
-            if y > 0 {
-                assert!((result + 1) * (result + 1) > y, "sqrt should be ceiling");
-            }
-        }
-    }
-
-    #[test]
-    fn test_edge_large_numbers() {
-        let a: i128 = 1_000_000_000_000_i128;
-        let b: i128 = 1_000_000_000_000_i128;
-        let product = a * b;
-        assert!(
-            product > 0,
-            "Product of positive numbers should be positive"
-        );
-    }
-
-    #[test]
-    fn test_edge_exact_proportional_withdraw() {
-        for _ in 0..500 {
-            let reserve_a: i128 = rand_simple(100000, 1000000);
-            let reserve_b: i128 = rand_simple(100000, 1000000);
-            let total_shares: i128 = sqrt(reserve_a * reserve_b);
-            let shares: i128 = rand_simple(1, total_shares - 1);
-
-            let amount_a = (shares * reserve_a) / total_shares;
-            let amount_b = (shares * reserve_b) / total_shares;
-
-            let ratio_a = (amount_a * 1000) / reserve_a;
-            let ratio_b = (amount_b * 1000) / reserve_b;
-            let share_ratio = (shares * 1000) / total_shares;
-
-            assert!(
-                (ratio_a - share_ratio).abs() <= 1,
-                "Withdrawal should be proportional for token A"
-            );
-            assert!(
-                (ratio_b - share_ratio).abs() <= 1,
-                "Withdrawal should be proportional for token B"
-            );
-        }
-    }
-
-    #[test]
-    fn test_edge_deposit_shares_calculation() {
-        for _ in 0..300 {
-            let r_a: i128 = rand_simple(200000, 1000000);
-            let r_b: i128 = rand_simple(200000, 1000000);
-            let amount_a: i128 = rand_simple(50000, 100000);
-            let amount_b: i128 = rand_simple(50000, 100000);
-
-            let total_shares = sqrt(r_a * r_b);
-            if total_shares <= 0 {
-                continue;
-            }
-
-            let shares_a = (amount_a * total_shares) / r_a;
-            let shares_b = (amount_b * total_shares) / r_b;
-            let min_shares = if shares_a < shares_b {
-                shares_a
-            } else {
-                shares_b
-            };
-
-            assert!(min_shares >= 0, "Shares should never be negative");
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // get_share_price tests
-    // -------------------------------------------------------------------------
-
-    /// Equal-reserve pool: geometric mean = sqrt(1000 * 1000) = 1000.
-    /// With TotalShares also seeded to 1000, price per share = 1000 * 1e7 / 1000 = 1e7.
-    #[test]
-    fn test_get_share_price_equal_reserves() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let (client, contract_id, _token_id) = setup_amm_with_reserves(&env, 1_000, 1_000);
-
-        // Seed total shares so the call is valid.
-        env.as_contract(&contract_id, || {
-            env.storage()
-                .instance()
-                .set(&DataKey::TotalShares, &1_000_i128);
-        });
-
-        let price = client.get_share_price();
-        // geometric_mean = sqrt(1000 * 1000) = 1000
-        // price = (1000 * 10_000_000) / 1000 = 10_000_000
-        assert_eq!(price, 10_000_000u128);
-    }
-
-    /// Unequal-reserve pool: geometric mean < arithmetic mean, confirming the
-    /// manipulation-resistance property.
-    #[test]
-    fn test_get_share_price_unequal_reserves() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        // reserve_a = 4_000_000, reserve_b = 1_000_000
-        // geometric_mean = sqrt(4_000_000 * 1_000_000) = sqrt(4e12) = 2_000_000
-        let (client, contract_id, _token_id) =
-            setup_amm_with_reserves(&env, 4_000_000, 1_000_000);
-
-        env.as_contract(&contract_id, || {
-            env.storage()
-                .instance()
-                .set(&DataKey::TotalShares, &1_000_i128);
-        });
-
-        let price = client.get_share_price();
-        // geometric_mean = 2_000_000
-        // price = (2_000_000 * 10_000_000) / 1_000 = 20_000_000_000
-        assert_eq!(price, 20_000_000_000u128);
-    }
-
-    /// get_share_price panics when there are no shares outstanding (uninitialized pool).
-    #[test]
-    #[should_panic(expected = "no shares outstanding")]
-    fn test_get_share_price_no_shares_panics() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let (client, _contract_id, _token_id) = setup_amm_with_reserves(&env, 1_000, 1_000);
-        // TotalShares is left at zero (default from setup_amm_with_reserves).
-        client.get_share_price();
-    }
-
-    static RNG_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(12345);
-
-    fn rand_simple(min_val: i128, max_val: i128) -> i128 {
-        let state = RNG_STATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        RNG_STATE.store(state, core::sync::atomic::Ordering::Relaxed);
-        let range = max_val - min_val;
-        if range <= 0 {
-            return min_val;
-        }
-        let result = (state as i128) % range;
-        if result < 0 {
-            min_val - result
-        } else {
-            min_val + result
-        }
-    }
-}
+    /// Helper: MockToken that

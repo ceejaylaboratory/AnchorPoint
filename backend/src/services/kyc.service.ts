@@ -18,6 +18,123 @@ import {
 export { SUPPORTED_ASSET_CODES as SUPPORTED_ASSETS };
 export { getAsset, isDepositSupported, isWithdrawSupported };
 
+/**
+ * KYC upload constraints.
+ *
+ * These constants are the single source of truth for server-side KYC file
+ * validation. The dashboard mirrors them in its client-side validation so
+ * invalid files are rejected before any upload starts. Keep both in sync.
+ */
+export const KYC_UPLOAD_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export const KYC_UPLOAD_ACCEPTED_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+] as const;
+
+export type KycUploadMimeType = (typeof KYC_UPLOAD_ACCEPTED_MIME_TYPES)[number];
+
+export const KYC_UPLOAD_ACCEPTED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf'] as const;
+
+export type KycUploadErrorCode =
+  | 'KYC_UPLOAD_FILE_TOO_LARGE'
+  | 'KYC_UPLOAD_UNSUPPORTED_FILE_TYPE'
+  | 'KYC_UPLOAD_EMPTY_FILE'
+  | 'KYC_UPLOAD_MISSING_FILE';
+
+export class KycUploadError extends Error {
+  public readonly code: KycUploadErrorCode;
+  public readonly statusCode: number;
+  public readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: KycUploadErrorCode,
+    message: string,
+    statusCode: number = 400,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'KycUploadError';
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+export interface KycUploadFileLike {
+  mimetype?: string;
+  originalname?: string;
+  size?: number;
+}
+
+export const isAcceptedKycMimeType = (mimeType?: string): boolean =>
+  !!mimeType &&
+  (KYC_UPLOAD_ACCEPTED_MIME_TYPES as readonly string[]).includes(mimeType.toLowerCase());
+
+export const isAcceptedKycExtension = (filename?: string): boolean => {
+  if (!filename) return false;
+  const lower = filename.toLowerCase();
+  return KYC_UPLOAD_ACCEPTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+};
+
+/**
+ * Validates a KYC upload file against the server-side rules and throws a
+ * typed {@link KycUploadError} with a clear, user-facing message when invalid.
+ */
+export const validateKycUploadFile = (file?: KycUploadFileLike | null): void => {
+  if (!file) {
+    throw new KycUploadError(
+      'KYC_UPLOAD_MISSING_FILE',
+      'No file was provided. Please select a document to upload.',
+      400,
+    );
+  }
+
+  if (typeof file.size === 'number' && file.size <= 0) {
+    throw new KycUploadError(
+      'KYC_UPLOAD_EMPTY_FILE',
+      'The selected file is empty. Please choose a non-empty document.',
+      400,
+    );
+  }
+
+  if (typeof file.size === 'number' && file.size > KYC_UPLOAD_MAX_FILE_SIZE_BYTES) {
+    const maxMb = KYC_UPLOAD_MAX_FILE_SIZE_BYTES / (1024 * 1024);
+    throw new KycUploadError(
+      'KYC_UPLOAD_FILE_TOO_LARGE',
+      `File is too large. Maximum allowed size is ${maxMb} MB.`,
+      413,
+      { maxFileSizeBytes: KYC_UPLOAD_MAX_FILE_SIZE_BYTES, actualSizeBytes: file.size },
+    );
+  }
+
+  const mimeAccepted = isAcceptedKycMimeType(file.mimetype);
+  const extensionAccepted = isAcceptedKycExtension(file.originalname);
+
+  if (!mimeAccepted && !extensionAccepted) {
+    throw new KycUploadError(
+      'KYC_UPLOAD_UNSUPPORTED_FILE_TYPE',
+      `Unsupported file type. Accepted formats: ${KYC_UPLOAD_ACCEPTED_MIME_TYPES.join(', ')}.`,
+      415,
+      { acceptedMimeTypes: [...KYC_UPLOAD_ACCEPTED_MIME_TYPES] },
+    );
+  }
+};
+
+/**
+ * Serializes a {@link KycUploadError} into a consistent API error payload so
+ * upload endpoints can return clear, typed errors to the dashboard.
+ */
+export const toKycUploadErrorResponse = (error: KycUploadError) => ({
+  error: {
+    code: error.code,
+    message: error.message,
+    ...(error.details ? { details: error.details } : {}),
+  },
+});
+
 export type SupportedAsset = string;
 
 export const normalizeAssetCode = (assetCode: string): string =>

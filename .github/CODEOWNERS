@@ -1,0 +1,86 @@
+# CODEOWNERS
+# Ownership rules for the repository.
+# Syntax: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+#
+# Rules are evaluated top-to-bottom; the last matching pattern takes precedence.
+# Security-sensitive paths are listed last so their owners always take priority.
+
+# ---------------------------------------------------------------------------
+# Default owners for everything in the repository
+# ---------------------------------------------------------------------------
+*                               @org/maintainers
+
+# ---------------------------------------------------------------------------
+# Root configuration files
+# ---------------------------------------------------------------------------
+/.github/                       @org/maintainers
+/.github/CODEOWNERS             @org/maintainers @org/security-team
+/.github/workflows/             @org/maintainers @org/security-team
+/CODEOWNERS                     @org/maintainers
+/.gitignore                     @org/maintainers
+/.editorconfig                  @org/maintainers
+/.env.example                   @org/maintainers @org/security-team
+/package.json                   @org/maintainers
+/package-lock.json              @org/maintainers
+/tsconfig.json                  @org/maintainers
+/README.md                      @org/maintainers @org/docs-team
+/CONTRIBUTING.md                @org/maintainers @org/docs-team
+/SECURITY.md                    @org/maintainers @org/security-team
+/LICENSE                        @org/maintainers
+
+# ---------------------------------------------------------------------------
+# Backend
+# ---------------------------------------------------------------------------
+/backend/                       @org/backend-team
+/backend/src/                   @org/backend-team
+/backend/tests/                 @org/backend-team
+
+# ---------------------------------------------------------------------------
+# Dashboard (frontend)
+# ---------------------------------------------------------------------------
+/dashboard/                     @org/dashboard-team
+/dashboard/src/                 @org/dashboard-team
+/dashboard/tests/               @org/dashboard-team
+
+# ---------------------------------------------------------------------------
+# Contracts
+# ---------------------------------------------------------------------------
+/contracts/                     @org/contracts-team @org/security-team
+
+# ---------------------------------------------------------------------------
+# Infrastructure
+# ---------------------------------------------------------------------------
+/infra/                         @org/infra-team @org/security-team
+/infra/terraform/               @org/infra-team @org/security-team
+/infra/k8s/                     @org/infra-team @org/security-team
+/infra/docker/                  @org/infra-team @org/security-team
+
+# ---------------------------------------------------------------------------
+# Documentation
+# ---------------------------------------------------------------------------
+/docs/                          @org/docs-team
+/docs/security/                 @org/docs-team @org/security-team
+
+# ---------------------------------------------------------------------------
+# Security-sensitive paths (highest priority — listed last)
+# ---------------------------------------------------------------------------
+# Backend authentication and key management
+/backend/src/auth/              @org/backend-team @org/security-team
+/backend/src/security/          @org/backend-team @org/security-team
+/backend/src/keys/              @org/backend-team @org/security-team
+/backend/src/crypto/            @org/backend-team @org/security-team
+/backend/**/auth/**             @org/backend-team @org/security-team
+/backend/**/keys/**             @org/backend-team @org/security-team
+/backend/**/secrets/**          @org/backend-team @org/security-team
+
+# Contracts (on-chain / protocol-critical)
+/contracts/**                   @org/contracts-team @org/security-team
+
+# Infrastructure (deployment / access control)
+/infra/**                       @org/infra-team @org/security-team
+
+# CI/CD and workflow definitions
+/.github/workflows/**           @org/maintainers @org/security-team
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

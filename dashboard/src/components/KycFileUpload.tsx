@@ -9,7 +9,8 @@ import {
   FileCheck, 
   ShieldCheck, 
   Lock,
-  ArrowRight
+  ArrowRight,
+  RotateCcw
 } from 'lucide-react';
 
 export const DEFAULT_MAX_SIZE_BYTES = 5 * 1024 * 1024; // 5MB
@@ -60,7 +61,6 @@ export function isSafeSignedUrl(url: string): boolean {
     return false;
   }
 }
-=======
 
 /**
  * Validates file size and format against allowed KYC document specifications.
@@ -97,12 +97,31 @@ export function validateKycFile(
 
   return { isValid: true };
 }
+import {
+  DEFAULT_MAX_SIZE_BYTES,
+  DEFAULT_ACCEPTED_TYPES,
+  ACCEPTED_EXTENSIONS,
+  validateKycFile
+} from '../utils/kycValidation';
+import UploadProgressBar, { UploadStatus } from './UploadProgressBar';
+
+export {
+  DEFAULT_MAX_SIZE_BYTES,
+  DEFAULT_ACCEPTED_TYPES,
+  ACCEPTED_EXTENSIONS,
+  validateKycFile
+};
 
 export interface KycFileUploadProps {
   documentTypeLabel?: string;
   maxSizeBytes?: number;
   acceptedTypes?: string[];
   autoUpload?: boolean;
+  uploadFile?: (
+    file: File,
+    onProgress: (percent: number) => void,
+    signal: AbortSignal
+  ) => Promise<string>;
   onFileSelect?: (file: File) => void;
   onUploadComplete?: (file: File, uploadId: string) => void;
   onUploadError?: (error: string) => void;
@@ -115,11 +134,45 @@ export interface KycFileUploadProps {
 }
 =======
 
+const defaultUploadFile = (
+  file: File,
+  onProgress: (percent: number) => void,
+  signal: AbortSignal
+): Promise<string> => {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Upload aborted', 'AbortError'));
+      return;
+    }
+
+    let progress = 0;
+    const interval = setInterval(() => {
+      if (signal.aborted) {
+        clearInterval(interval);
+        reject(new DOMException('Upload aborted', 'AbortError'));
+        return;
+      }
+      progress = Math.min(100, progress + Math.floor(Math.random() * 20) + 15);
+      onProgress(progress);
+      if (progress >= 100) {
+        clearInterval(interval);
+        resolve(`KYC-DOC-${Math.random().toString(36).substring(2, 9).toUpperCase()}`);
+      }
+    }, 150);
+
+    signal.addEventListener('abort', () => {
+      clearInterval(interval);
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    });
+  });
+};
+
 export const KycFileUpload: React.FC<KycFileUploadProps> = ({
   documentTypeLabel = 'Government-issued ID or Passport',
   maxSizeBytes = DEFAULT_MAX_SIZE_BYTES,
   acceptedTypes = DEFAULT_ACCEPTED_TYPES,
   autoUpload = true,
+  uploadFile = defaultUploadFile,
   onFileSelect,
   onUploadComplete,
   onUploadError,
@@ -134,8 +187,15 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
   const [isUploaded, setIsUploaded] = useState<boolean>(false);
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
   const [signedUrlExpiresAt, setSignedUrlExpiresAt] = useState<number | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<UploadStatus>('idle');
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const isUploading = uploadStatus === 'uploading';
+  const isUploaded = uploadStatus === 'success';
+  const isError = uploadStatus === 'error';
 
   // Clean up object URLs to avoid memory leaks
   useEffect(() => {
@@ -161,11 +221,55 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
     }, remaining);
     return () => clearTimeout(timer);
   }, [signedUrlExpiresAt]);
+  // Abort any in-flight upload on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const startUpload = useCallback(async (file: File) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setUploadStatus('uploading');
+    setUploadProgress(0);
+    setUploadError(null);
+
+    try {
+      const uploadId = await uploadFile(
+        file,
+        (percent) => {
+          if (!controller.signal.aborted) {
+            setUploadProgress(Math.max(0, Math.min(100, percent)));
+          }
+        },
+        controller.signal
+      );
+
+      if (controller.signal.aborted) return;
+
+      setUploadProgress(100);
+      setUploadStatus('success');
+      if (onUploadComplete) onUploadComplete(file, uploadId);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Upload failed. Please check your connection and try again.';
+      setUploadStatus('error');
+      setUploadError(message);
+      if (onUploadError) onUploadError(message);
+    }
+  }, [uploadFile, onUploadComplete, onUploadError]);
 
   const processFile = useCallback((file: File) => {
     setValidationError(null);
     setUploadProgress(0);
-    setIsUploaded(false);
+    setUploadError(null);
+    setUploadStatus('idle');
 
     const validation = validateKycFile(file, maxSizeBytes, acceptedTypes);
     if (!validation.isValid) {
@@ -185,11 +289,10 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
       setPreviewUrl(null);
     }
 
-    // Auto upload with simulated progress
     if (autoUpload) {
       startUpload(file);
     }
-  }, [maxSizeBytes, acceptedTypes, autoUpload, onFileSelect, onUploadError]);
+  }, [maxSizeBytes, acceptedTypes, autoUpload, onFileSelect, onUploadError, startUpload]);
 
   const startUpload = (file: File) => {
     setIsUploading(true);
@@ -238,6 +341,18 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
         setUploadProgress(progress);
       }
     }, 150);
+  const handleRetry = () => {
+    if (selectedFile) {
+      startUpload(selectedFile);
+    }
+  };
+
+  const handleCancelUpload = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setUploadStatus('idle');
+    setUploadProgress(0);
+    setUploadError(null);
   };
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -275,14 +390,16 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
   };
 
   const handleRemoveFile = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setSelectedFile(null);
     if (previewUrl) {
       URL.revokeObjectURL(previewUrl);
       setPreviewUrl(null);
     }
     setUploadProgress(0);
-    setIsUploading(false);
-    setIsUploaded(false);
+    setUploadStatus('idle');
+    setUploadError(null);
     setValidationError(null);
     setSignedUrl(null);
     setSignedUrlExpiresAt(null);
@@ -406,26 +523,16 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
             </button>
           </div>
 
-          {/* Progress Indicator */}
-          {isUploading && (
-            <div className="space-y-2" data-testid="kyc-upload-progress-container">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-400 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-primary animate-ping" />
-                  Encrypting & Uploading to Anchor Vault...
-                </span>
-                <span className="font-mono font-bold text-primary" data-testid="kyc-progress-percent">
-                  {uploadProgress}%
-                </span>
-              </div>
-              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-indigo-500 transition-all duration-200"
-                  style={{ width: `${uploadProgress}%` }}
-                />
-              </div>
-            </div>
-          )}
+          {/* Per-file upload status & progress */}
+          <UploadProgressBar
+            fileName={selectedFile.name}
+            progress={uploadProgress}
+            status={uploadStatus}
+            errorMessage={uploadError || undefined}
+            onRetry={handleRetry}
+            onCancel={handleCancelUpload}
+            onRemove={handleRemoveFile}
+          />
 
           {/* Upload Complete state */}
           {isUploaded && (
@@ -452,6 +559,26 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
                   Replace
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* Retry banner for failed uploads */}
+          {isError && (
+            <div
+              data-testid="kyc-upload-error"
+              className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle size={16} className="text-rose-400 flex-shrink-0" />
+                <span>{uploadError || 'Upload failed. Please try again.'}</span>
+              </div>
+              <button
+                onClick={handleRetry}
+                data-testid="kyc-retry-upload-btn"
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-semibold transition-colors"
+              >
+                <RotateCcw size={13} /> Retry
+              </button>
             </div>
           )}
         </div>

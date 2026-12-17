@@ -1,0 +1,47 @@
+name: Feature request
+description: Suggest an idea or improvement for this project
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to suggest a feature! Please fill out the sections below.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use case
+      description: What problem are you trying to solve? Describe your use case.
+      placeholder: I'm always frustrated when...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the solution you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe any alternative solutions or features you've considered.
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add any other context, screenshots, or examples about the feature request here.
+    validations:
+      required: false
+  - type: checkboxes
+    id: security
+    attributes:
+      label: Security
+      description: Please do not report security vulnerabilities in public issues.
+      options:
+        - label: This is not a security vulnerability (security issues should be reported via private disclosure)
+          required: true

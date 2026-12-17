@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
 import { Upload, AlertCircle, CheckCircle2, FileText, ExternalLink } from 'lucide-react';
+import { Upload, AlertCircle, CheckCircle2, FileText, RotateCcw, X } from 'lucide-react';
 import clsx from 'clsx';
 import type { FieldRequirement } from '../types';
 import { UploadProgressBar } from './UploadProgressBar';
@@ -51,11 +52,15 @@ export const KycDocumentUpload = ({
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const dragCounter = useRef<Record<string, number>>({});
   const previewUrls = useRef<Record<string, string>>({});
+  const abortControllers = useRef<Record<string, AbortController>>({});
+  const pendingFiles = useRef<Record<string, File>>({});
 
   useEffect(() => {
     const urls = previewUrls.current;
+    const controllers = abortControllers.current;
     return () => {
       Object.values(urls).forEach((url) => URL.revokeObjectURL(url));
+      Object.values(controllers).forEach((controller) => controller.abort());
     };
   }, []);
 
@@ -128,22 +133,12 @@ export const KycDocumentUpload = ({
     return url;
   }, []);
 
-  const handleFileChange = useCallback(
-    async (field: FieldRequirement, file: File | undefined) => {
-      if (!file) {
-        return;
-      }
-
-      const validation = validateKycFile(file);
-      if (!validation.valid) {
-        updateFieldState(field.key, {
-          status: 'error',
-          progress: 0,
-          error: validation.error,
-          uploadId: undefined,
-        });
-        return;
-      }
+  const startUpload = useCallback(
+    async (field: FieldRequirement, file: File) => {
+      abortControllers.current[field.key]?.abort();
+      const controller = new AbortController();
+      abortControllers.current[field.key] = controller;
+      pendingFiles.current[field.key] = file;
 
       updateFieldState(field.key, {
         status: 'uploading',
@@ -160,9 +155,20 @@ export const KycDocumentUpload = ({
           account,
           fieldName: field.key,
           file,
-          onProgress: (percent) => updateFieldState(field.key, { progress: percent }),
+          signal: controller.signal,
+          onProgress: (percent) => {
+            if (!controller.signal.aborted) {
+              updateFieldState(field.key, { progress: percent });
+            }
+          },
         });
 
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        delete abortControllers.current[field.key];
+        delete pendingFiles.current[field.key];
         updateFieldState(field.key, {
           status: 'complete',
           progress: 100,
@@ -172,6 +178,10 @@ export const KycDocumentUpload = ({
           signedUrlError: undefined,
         });
       } catch (error) {
+        if (controller.signal.aborted) {
+          return;
+        }
+        delete abortControllers.current[field.key];
         updateFieldState(field.key, {
           status: 'error',
           error: error instanceof Error ? error.message : 'Upload failed',
@@ -179,6 +189,64 @@ export const KycDocumentUpload = ({
       }
     },
     [account, apiBaseUrl, assignPreview, updateFieldState],
+  );
+
+  const handleFileChange = useCallback(
+    async (field: FieldRequirement, file: File | undefined) => {
+      if (!file) {
+        return;
+      }
+
+      const validation = validateKycFile(file);
+      if (!validation.valid) {
+        updateFieldState(field.key, {
+          status: 'error',
+          progress: 0,
+          error: validation.error,
+          uploadId: undefined,
+          fileName: file.name,
+        });
+        return;
+      }
+
+      await startUpload(field, file);
+    },
+    [startUpload, updateFieldState],
+  );
+
+  const handleRetry = useCallback(
+    (field: FieldRequirement) => {
+      const file = pendingFiles.current[field.key];
+      if (!file) {
+        return;
+      }
+      const validation = validateKycFile(file);
+      if (!validation.valid) {
+        updateFieldState(field.key, {
+          status: 'error',
+          progress: 0,
+          error: validation.error,
+          uploadId: undefined,
+        });
+        return;
+      }
+      void startUpload(field, file);
+    },
+    [startUpload, updateFieldState],
+  );
+
+  const handleCancel = useCallback(
+    (field: FieldRequirement) => {
+      abortControllers.current[field.key]?.abort();
+      delete abortControllers.current[field.key];
+      updateFieldState(field.key, {
+        status: 'idle',
+        progress: 0,
+        error: undefined,
+        uploadId: undefined,
+      });
+    },
+    [updateFieldState],
   );
 
   const handleDragEnter = useCallback((event: DragEvent, key: string) => {
@@ -239,6 +307,9 @@ export const KycDocumentUpload = ({
     // Drop file references and previews once documents are handed off.
     Object.values(previewUrls.current).forEach((url) => URL.revokeObjectURL(url));
     previewUrls.current = {};
+    Object.values(abortControllers.current).forEach((controller) => controller.abort());
+    abortControllers.current = {};
+    pendingFiles.current = {};
     dragCounter.current = {};
     setUploadStates({});
   };
@@ -325,8 +396,10 @@ export const KycDocumentUpload = ({
                     {state.status === 'complete'
                       ? 'Uploaded successfully'
                       : state.status === 'uploading'
-                        ? 'Uploading...'
-                        : 'Awaiting upload'}
+                        ? `Uploading... ${state.progress}%`
+                        : state.status === 'error'
+                          ? 'Upload failed'
+                          : 'Awaiting upload'}
                   </p>
                 </div>
                 {state.status === 'complete' && (
@@ -334,6 +407,28 @@ export const KycDocumentUpload = ({
                 )}
                 {state.status === 'error' && (
                   <AlertCircle size={18} className="shrink-0 text-rose-400" aria-label="Upload failed" />
+                )}
+                {state.status === 'uploading' && (
+                  <button
+                    type="button"
+                    onClick={() => handleCancel(field)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:border-slate-500 hover:text-slate-100"
+                    aria-label={`Cancel upload for ${field.label}`}
+                  >
+                    <X size={14} aria-hidden="true" />
+                    Cancel
+                  </button>
+                )}
+                {state.status === 'error' && pendingFiles.current[field.key] && (
+                  <button
+                    type="button"
+                    onClick={() => handleRetry(field)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:border-slate-500 hover:text-slate-100"
+                    aria-label={`Retry upload for ${field.label}`}
+                  >
+                    <RotateCcw size={14} aria-hidden="true" />
+                    Retry
+                  </button>
                 )}
               </div>
             )}
@@ -345,7 +440,9 @@ export const KycDocumentUpload = ({
             )}
 
             {state.status === 'error' && state.error && (
-              <p className="mt-2 text-xs text-rose-400">{state.error}</p>
+              <p className="mt-2 text-xs text-rose-400" role="alert">
+                {state.error}
+              </p>
             )}
 
             {state.status === 'complete' && state.uploadId && (

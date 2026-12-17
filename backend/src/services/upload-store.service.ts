@@ -5,7 +5,7 @@ import { generateStorageKey } from '../utils/storage-key';
 import { getKeyManagementService } from '../lib/key-management.service';
 import { EncryptedKey } from '../lib/key-management.types';
 
-export type UploadStatus = 'PENDING' | 'COMPLETED' | 'EXPIRED' | 'EXPIRED_DELETED';
+export type UploadStatus = 'PENDING' | 'COMPLETED' | 'EXPIRED' | 'EXPIRED_DELETED' | 'CANCELLED';
 
 export interface UploadRecord {
   uploadId: string;
@@ -118,14 +118,52 @@ export class UploadStorageError extends Error {
   readonly code = 'storage_provider_error' as const;
   readonly operation: string;
   readonly originalError: unknown;
+  /** True when the failure is transient (network/timeout/5xx) and the client may retry. */
+  readonly retryable: boolean;
 
-  constructor(operation: string, originalError: unknown) {
+  constructor(operation: string, originalError: unknown, retryable?: boolean) {
     const reason = originalError instanceof Error ? originalError.message : String(originalError);
     super(`Storage provider ${operation} failed: ${reason}`);
     this.name = 'UploadStorageError';
     this.operation = operation;
     this.originalError = originalError;
+    this.retryable = retryable ?? isRetryableStorageError(originalError);
   }
+}
+
+/**
+ * Raised when an upload request fails client-side validation (size, type,
+ * missing fields). These failures are permanent and must not be retried.
+ */
+export class UploadValidationError extends Error {
+  readonly code = 'upload_validation_error' as const;
+  readonly retryable = false;
+  readonly field?: string;
+
+  constructor(message: string, field?: string) {
+    super(message);
+    this.name = 'UploadValidationError';
+    this.field = field;
+  }
+}
+
+/** True when a storage SDK error is likely transient and safe to retry. */
+export function isRetryableStorageError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as {
+    name?: string;
+    Code?: string;
+    code?: string;
+    statusCode?: number;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const status = e.$metadata?.httpStatusCode ?? e.statusCode;
+  if (typeof status === 'number') {
+    return status >= 500 || status === 408 || status === 429;
+  }
+  const transientNames = ['TimeoutError', 'RequestTimeout', 'NetworkingError', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE'];
+  const name = e.name ?? e.Code ?? e.code;
+  return typeof name === 'string' && transientNames.includes(name);
 }
 
 /** True when a storage SDK error means the object does not exist (S3 NotFound / NoSuchKey / 404). */
@@ -242,6 +280,26 @@ export const uploadStore = {
       throw new SignedUrlError();
     }
     return record;
+   * Cancel a pending upload. Completed uploads cannot be cancelled; returns
+   * false when the record is missing or no longer pending.
+   */
+  cancel(uploadId: string): boolean {
+    const r = records.get(uploadId);
+    if (!r || r.status !== 'PENDING') return false;
+    r.status = 'CANCELLED';
+    return true;
+  },
+
+  /** Remove records that were cancelled or expired, returning the count removed. */
+  purgeAborted(): number {
+    let count = 0;
+    for (const [id, r] of records.entries()) {
+      if (r.status === 'CANCELLED' || r.status === 'EXPIRED' || r.status === 'EXPIRED_DELETED') {
+        records.delete(id);
+        count++;
+      }
+    }
+    return count;
   },
 
   /** Test helper: clear all in-memory records. */

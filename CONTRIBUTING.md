@@ -1,8 +1,13 @@
 # Contributing to AnchorPoint
 
-Thank you for your interest in contributing to AnchorPoint! This guide will help you get started.
+Thank you for your interest in contributing to AnchorPoint! This guide is written
+for first-time open source contributors and covers everything you need to go from
+clone to merged pull request.
 
-## Development Setup
+> **Found a security vulnerability?** Do **not** open a public issue. Follow the
+> private disclosure process in [SECURITY.md](SECURITY.md).
+
+## Quick Start
 
 ### Prerequisites
 
@@ -11,49 +16,47 @@ Thank you for your interest in contributing to AnchorPoint! This guide will help
 - **Rust** and **Cargo** (for smart contracts)
 - **Docker** and **Docker Compose** (optional, for full stack)
 
-### Getting Started
+### 1. Clone the repository
 
-1. **Clone the repository:**
+```bash
+git clone https://github.com/ceejaylaboratory/AnchorPoint.git
+cd AnchorPoint
+```
 
-   ```bash
-   git clone https://github.com/ceejaylaboratory/AnchorPoint.git
-   cd AnchorPoint
-   ```
+### 2. Install root dependencies (sets up git hooks)
 
-2. **Install dependencies:**
+```bash
+npm install
+```
 
-   ```bash
-   # Backend
-   cd backend && npm install
+This also installs the secretlint pre-commit hook via
+`scripts/install-git-hooks.mjs` (see [Secret Scanning](#secret-scanning-pre-commit)).
 
-   # Dashboard (frontend)
-   cd ../dashboard && npm install
-   ```
+### 3. Backend
 
-3. **Set up environment variables:**
+```bash
+cd backend
+npm install
+cp .env.example .env        # edit .env with your local configuration
+npx prisma migrate dev      # create/apply the local database schema
+npm run dev                 # start the API server
+```
 
-   ```bash
-   cd backend
-   cp .env.example .env
-   # Edit .env with your configuration
-   ```
+### 4. Dashboard
 
-4. **Run database migrations:**
+```bash
+cd dashboard
+npm install
+npm run dev                 # http://localhost:5173
+```
 
-   ```bash
-   cd backend
-   npx prisma migrate dev
-   ```
+### 5. Contracts
 
-5. **Start the development servers:**
-
-   ```bash
-   # Backend (from /backend)
-   npm run dev
-
-   # Dashboard (from /dashboard)
-   npm run dev
-   ```
+```bash
+cd contracts
+cargo test                  # run contract tests
+cargo clippy                # ensure no compiler warnings
+```
 
 ### Using Docker (Full Stack)
 
@@ -62,6 +65,12 @@ docker-compose up -d
 ```
 
 This starts the backend, Redis, Jaeger (tracing), and Prometheus (metrics).
+
+### Manual end-to-end testing
+
+1. Start the demo anchor server: `cd demo && npm start`
+2. Start the dashboard: `cd dashboard && npm run dev`
+3. Open http://localhost:5173 in your browser.
 
 ## Project Structure
 
@@ -90,36 +99,79 @@ AnchorPoint/
 ### Reporting Bugs
 
 1. Check [existing issues](https://github.com/ceejaylaboratory/AnchorPoint/issues) to avoid duplicates.
-2. Open a new issue with the **bug** label.
+2. Open a new issue using the **Bug report** template (`.github/ISSUE_TEMPLATE/`).
 3. Include:
    - Steps to reproduce
    - Expected vs actual behavior
-   - Environment details (OS, Node version, etc.)
+   - Logs and environment details (OS, Node version, etc.)
 
 ### Suggesting Features
 
-1. Open an issue with the **enhancement** label.
+1. Open an issue using the **Feature request** template.
 2. Describe the use case and proposed solution.
 3. Wait for discussion before implementing.
+
+### Reporting Security Vulnerabilities
+
+Never report vulnerabilities in public issues, discussions, or pull requests.
+Use the private disclosure process documented in [SECURITY.md](SECURITY.md).
+
+### Good First Issues
+
+New to the project? Look for issues labelled **`good first issue`** in the
+[issue tracker](https://github.com/ceejaylaboratory/AnchorPoint/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+These are scoped, well-described tasks that do not require deep knowledge of the
+codebase.
+
+**How to claim an issue:**
+
+1. Comment on the issue saying you would like to work on it.
+2. Wait for a maintainer to assign it to you (usually within a couple of days).
+3. Ask questions in the issue thread if anything is unclear — that is what it is for.
+4. If you can no longer work on it, comment so it can be reassigned.
 
 ### Submitting Changes
 
 1. **Fork** the repository.
-2. **Create a branch** from `main`:
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
+2. **Create a branch** from `main` using the naming convention below.
 3. **Make your changes** following the code style guidelines below.
 4. **Write or update tests** for your changes.
-5. **Commit** with a clear message:
-   ```bash
-   git commit -m "feat: add virtual scrolling to transaction list"
-   ```
+5. **Commit** using [Conventional Commits](#commit-message-convention).
 6. **Push** to your fork:
    ```bash
-   git push origin feature/your-feature-name
+   git push origin <your-branch>
    ```
-7. **Open a Pull Request** against `main`.
+7. **Open a Pull Request** against `main` using the PR template and complete the checklist.
+
+### Branch Naming
+
+Create branches from `main` using one of these prefixes:
+
+| Prefix     | Use for                                  | Example                          |
+| ---------- | ---------------------------------------- | -------------------------------- |
+| `feature/` | New features                             | `feature/dark-mode-toggle`       |
+| `fix/`     | Bug fixes                                | `fix/expired-jwt-handling`       |
+| `docs/`    | Documentation only                       | `docs/update-setup-guide`        |
+| `chore/`   | Build, tooling, dependency updates       | `chore/bump-prisma`              |
+
+### Code Ownership and Review
+
+Ownership is defined in [`.github/CODEOWNERS`](.github/CODEOWNERS). When you open
+a PR, GitHub automatically requests review from the owners of the files you
+touched.
+
+| Area        | Paths                                              |
+| ----------- | -------------------------------------------------- |
+| Backend     | `backend/`                                         |
+| Dashboard   | `dashboard/`                                       |
+| Contracts   | `contracts/`, `src/`                               |
+| Infra       | `infra/`, `docker-compose.yml`, `.github/`         |
+| Docs        | `docs/`, `*.md`                                    |
+
+**Security-sensitive paths** — authentication and authorization, key management,
+smart contracts, and infrastructure configuration — require review from the
+relevant code owners before merge. Do not merge or self-approve changes to these
+paths; at least one owner approval is mandatory.
 
 ### Secret Scanning (pre-commit)
 
@@ -314,6 +366,40 @@ up to date so the exclusion stays justified.
 - Reference related issues (e.g., `Closes #42`).
 - Ensure CI passes before requesting review.
 - Be responsive to review feedback.
+- Request review from the code owners listed in `.github/CODEOWNERS` for the
+  areas you changed.
+
+### PR Checklist
+
+Copy this into your PR description (the PR template includes it):
+
+- [ ] Tests added or updated for the change
+- [ ] Documentation updated (README, `docs/`, or inline docs) if behavior changed
+- [ ] CI is passing
+- [ ] Related issue linked (`Closes #...`)
+- [ ] No secrets, credentials, or `.env` files committed
+- [ ] Code owner review requested for security-sensitive paths (auth, key
+      management, contracts, infra)
+
+## Dependency Update Policy
+
+Dependency updates are automated with Dependabot (`.github/dependabot.yml`) to
+keep the project secure without creating noise.
+
+- **Grouped updates:** minor and patch updates for npm and Cargo dependencies are
+  grouped into a single PR per ecosystem so routine bumps are easy to review.
+- **Schedules:** updates run on a weekly schedule (Monday mornings) to avoid
+  mid-week churn.
+- **Automerge:** safe patch updates (patch-level bumps that pass CI) are
+  auto-merged once checks are green. Minor and major updates require human review.
+- **Critical security updates are prioritized:** Dependabot security alerts and
+  security PRs are opened immediately, labelled `security`, and reviewed and
+  merged ahead of feature work. Do not let a security PR sit unreviewed.
+- **Reviewing dependency PRs:** check the changelog for breaking changes, confirm
+  CI passes, and verify lockfiles are updated consistently.
+
+If you need to bump a dependency manually, follow the same rules: keep the change
+focused, explain why in the PR description, and link any related advisory.
 
 ## Code of Conduct
 
@@ -324,5 +410,6 @@ Please be respectful and constructive in all interactions. We are building a wel
 If you have questions, feel free to:
 - Open a [discussion](https://github.com/ceejaylaboratory/AnchorPoint/issues) on GitHub
 - Check existing documentation in the `docs/` directories
+- Review [SECURITY.md](SECURITY.md) for vulnerability disclosure
 
 Thank you for contributing to AnchorPoint!
