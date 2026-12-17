@@ -1538,4 +1538,234 @@ mod tests {
                 .unwrap();
         });
     }
+
+    // ── Cooldown, penalty and claim correctness (Issue #1805) ───────────────
+
+    fn stake_token_client<'a>(env: &'a Env, ls_id: &Address) -> TokenClient<'a> {
+        let stake_token: Address = env.as_contract(ls_id, || {
+            env.storage().instance().get(&DataKey::StakeToken).unwrap()
+        });
+        TokenClient::new(env, &stake_token)
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #7)")]
+    fn test_unstake_one_second_before_cooldown_ends() {
+        let (env, ls_id, _, _, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        let token_id = client.stake(&alice, &500_000, &3600);
+
+        // Lock ends at 4_600; one second earlier must still be locked.
+        env.ledger().with_mut(|li| li.timestamp = 4_599);
+        client.unstake(&alice, &token_id);
+    }
+
+    #[test]
+    fn test_unstake_exactly_at_cooldown_end() {
+        let (env, ls_id, _, _, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let token_client = stake_token_client(&env, &ls_id);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        let token_id = client.stake(&alice, &500_000, &3600);
+        assert_eq!(client.get_stake_info(&token_id).lock_time, 4_600);
+
+        env.ledger().with_mut(|li| li.timestamp = 4_600);
+        client.unstake(&alice, &token_id);
+
+        assert_eq!(token_client.balance(&alice), 1_000_000);
+        assert_eq!(client.get_stake_info(&token_id).amount, 0);
+    }
+
+    #[test]
+    fn test_zero_cooldown_unstakes_immediately() {
+        let (env, ls_id, _, _, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let token_client = stake_token_client(&env, &ls_id);
+
+        let token_id = client.stake(&alice, &500_000, &0);
+        client.unstake(&alice, &token_id);
+
+        assert_eq!(token_client.balance(&alice), 1_000_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #5)")]
+    fn test_cooldown_overflow_rejected() {
+        let (env, ls_id, _, _, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.stake(&alice, &500_000, &u64::MAX);
+    }
+
+    #[test]
+    fn test_emergency_withdraw_full_penalty() {
+        let (env, ls_id, _, admin, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let token_client = stake_token_client(&env, &ls_id);
+
+        // 100% fee: the whole stake goes to the treasury, nothing to the user.
+        client.set_emergency_fee(&admin, &10_000);
+        let token_id = client.stake(&alice, &500_000, &3600);
+        client.pause(&admin);
+        client.emergency_withdraw(&alice, &token_id);
+
+        assert_eq!(token_client.balance(&alice), 500_000);
+        assert_eq!(token_client.balance(&admin), 500_000);
+        assert_eq!(token_client.balance(&ls_id), 0);
+    }
+
+    #[test]
+    fn test_emergency_withdraw_penalty_rounds_down_on_tiny_stake() {
+        let (env, ls_id, _, admin, alice, bob, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let token_client = stake_token_client(&env, &ls_id);
+
+        // 10% of 9 is 0.9, floored to 0: no fee is taken.
+        let small = client.stake(&alice, &9, &3600);
+        // 10% of 10 is exactly 1.
+        let exact = client.stake(&bob, &10, &3600);
+        client.pause(&admin);
+        client.emergency_withdraw(&alice, &small);
+        client.emergency_withdraw(&bob, &exact);
+
+        assert_eq!(token_client.balance(&alice), 1_000_000);
+        assert_eq!(token_client.balance(&bob), 1_000_000 - 1);
+        assert_eq!(token_client.balance(&admin), 1);
+        assert_eq!(token_client.balance(&ls_id), 0);
+    }
+
+    #[test]
+    fn test_emergency_withdraw_penalty_one_bps() {
+        let (env, ls_id, _, admin, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let token_client = stake_token_client(&env, &ls_id);
+
+        // 0.01% of 1_000_000 is exactly 100.
+        client.set_emergency_fee(&admin, &1);
+        let token_id = client.stake(&alice, &1_000_000, &3600);
+        client.pause(&admin);
+        client.emergency_withdraw(&alice, &token_id);
+
+        assert_eq!(token_client.balance(&alice), 999_900);
+        assert_eq!(token_client.balance(&admin), 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "fee_bps out of range")]
+    fn test_set_emergency_fee_above_max_rejected() {
+        let (env, ls_id, _, admin, _, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        client.set_emergency_fee(&admin, &10_001);
+    }
+
+    #[test]
+    #[should_panic(expected = "fee_bps out of range")]
+    fn test_set_emergency_fee_negative_rejected() {
+        let (env, ls_id, _, admin, _, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        client.set_emergency_fee(&admin, &-1);
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #13)")]
+    fn test_set_emergency_fee_non_admin_rejected() {
+        let (env, ls_id, _, _, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        client.set_emergency_fee(&alice, &0);
+    }
+
+    #[test]
+    fn test_reward_accrual_rounds_in_favor_of_protocol() {
+        let (env, ls_id, _, admin, alice, bob, reward_token) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let reward_client = TokenClient::new(&env, &reward_token);
+
+        let a = client.stake(&alice, &1, &0);
+        let b = client.stake(&bob, &2, &0);
+        // 10 / 3 per staked unit: alice earns 3, bob earns 6, 1 stays in the contract.
+        client.deposit_rewards(&admin, &10);
+
+        assert_eq!(client.claim(&alice, &a), 3);
+        assert_eq!(client.claim(&bob, &b), 6);
+        assert_eq!(reward_client.balance(&ls_id), 1);
+    }
+
+    #[test]
+    fn test_late_staker_earns_only_later_rewards() {
+        let (env, ls_id, _, admin, alice, bob, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+
+        let a = client.stake(&alice, &500_000, &0);
+        client.deposit_rewards(&admin, &1_000);
+        let b = client.stake(&bob, &500_000, &0);
+        client.deposit_rewards(&admin, &1_000);
+
+        assert_eq!(client.get_stake_info(&a).pending_rewards, 1_500);
+        assert_eq!(client.get_stake_info(&b).pending_rewards, 500);
+    }
+
+    #[test]
+    fn test_claim_twice_pays_once() {
+        let (env, ls_id, _, admin, alice, _, reward_token) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let reward_client = TokenClient::new(&env, &reward_token);
+
+        let token_id = client.stake(&alice, &500_000, &3600);
+        client.deposit_rewards(&admin, &1_000);
+
+        assert_eq!(client.claim(&alice, &token_id), 1_000);
+        assert_eq!(client.claim(&alice, &token_id), 0);
+        assert_eq!(reward_client.balance(&alice), 1_000);
+    }
+
+    #[test]
+    fn test_claim_then_unstake_does_not_pay_again() {
+        let (env, ls_id, _, admin, alice, _, reward_token) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let reward_client = TokenClient::new(&env, &reward_token);
+
+        let token_id = client.stake(&alice, &500_000, &0);
+        client.deposit_rewards(&admin, &1_000);
+
+        assert_eq!(client.claim(&alice, &token_id), 1_000);
+        client.unstake(&alice, &token_id);
+
+        assert_eq!(reward_client.balance(&alice), 1_000);
+        assert_eq!(reward_client.balance(&ls_id), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #6)")]
+    fn test_previous_owner_cannot_claim_after_transfer() {
+        let (env, ls_id, nft_id, admin, alice, bob, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        let nft_client = nft_metadata::NftMetadataContractClient::new(&env, &nft_id);
+
+        let token_id = client.stake(&alice, &500_000, &3600);
+        client.deposit_rewards(&admin, &1_000);
+        assert_eq!(client.claim(&alice, &token_id), 1_000);
+
+        nft_client.transfer(&alice, &bob, &token_id);
+        client.claim(&alice, &token_id);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_claim_after_emergency_withdraw_rejected() {
+        let (env, ls_id, _, admin, alice, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+
+        let token_id = client.stake(&alice, &500_000, &3600);
+        client.deposit_rewards(&admin, &1_000);
+        client.pause(&admin);
+        client.emergency_withdraw(&alice, &token_id);
+        client.unpause(&admin);
+
+        // The receipt NFT was burned, so there is no owner left to claim.
+        client.claim(&alice, &token_id);
+    }
 }
