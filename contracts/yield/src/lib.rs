@@ -69,14 +69,19 @@ pub struct YieldDistribution;
 
 #[contractimpl]
 impl YieldDistribution {
-    pub fn set_security_registry(env: Env, registry: Address) {
+    /// Wires the emergency circuit-breaker registry consulted by the pause
+    /// checks. Admin-only: a registry chosen by an attacker would report every
+    /// state as unpaused and silently disable the breaker.
+    pub fn set_security_registry(env: Env, caller: Address, registry: Address) {
+        Self::_require_admin(&env, &caller);
         if env.storage().instance().has(&symbol_short!("sec_reg")) {
             panic!("already set");
         }
         env.storage()
             .instance()
             .set(&symbol_short!("sec_reg"), &registry);
-        env.events().publish((symbol_short!("sec_reg"),), registry);
+        env.events()
+            .publish((symbol_short!("sec_reg"),), (caller, registry));
     }
 
     // ── Admin / Initialisation ────────────────────────────────────────────
@@ -1211,7 +1216,7 @@ mod tests {
         let registry_client = MockRegistryClient::new(&env, &registry_id);
         registry_client.set_paused(&true);
 
-        client.set_security_registry(&registry_id);
+        client.set_security_registry(&admin, &registry_id);
         client.deposit_rewards(&admin, &1_000);
     }
 
@@ -1647,15 +1652,25 @@ mod tests {
     #[test]
     #[should_panic(expected = "contract is paused")]
     fn test_paused_vault_blocks_deposit() {
-        let (env, contract_id, _admin, alice, _bob, _reward_token, _stake_token) = setup();
+        let (env, contract_id, admin, alice, _bob, _reward_token, _stake_token) = setup();
         let client = YieldDistributionClient::new(&env, &contract_id);
 
         let reg_id = env.register(MockRegistry, ());
         let reg_client = MockRegistryClient::new(&env, &reg_id);
         reg_client.set_paused(&true);
-        client.set_security_registry(&reg_id);
+        client.set_security_registry(&admin, &reg_id);
 
         client.deposit(&alice, &100);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_security_registry_rejects_non_admin() {
+        let (env, contract_id, _admin, _alice, _bob, _reward_token, _stake_token) = setup();
+        let client = YieldDistributionClient::new(&env, &contract_id);
+        let stranger = Address::generate(&env);
+        let reg_id = env.register(MockRegistry, ());
+        client.set_security_registry(&stranger, &reg_id);
     }
 
     #[test]
