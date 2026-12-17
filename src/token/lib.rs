@@ -1444,6 +1444,229 @@ mod tests {
 }
 
 /// ============================================================================
+/// Interface compliance
+/// ============================================================================
+/// Metadata, balance and allowance behavior that integrators rely on, including
+/// the edge cases. `docs/TOKEN_INTERFACE.md` documents where this contract
+/// differs from the standard SEP-41 interface.
+#[cfg(test)]
+mod interface_compliance {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    const NO_EXPIRY: u32 = u32::MAX;
+
+    fn setup() -> (Env, TokenContractClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(TokenContract, ());
+        let client = TokenContractClient::new(&env, &id);
+        client.initialize(
+            &Address::generate(&env),
+            &6u32,
+            &String::from_str(&env, "Anchor USD"),
+            &String::from_str(&env, "AUSD"),
+        );
+        (env, client)
+    }
+
+    fn err(e: ContractError) -> Result<soroban_sdk::Error, soroban_sdk::InvokeError> {
+        Ok(e.into())
+    }
+
+    #[test]
+    fn metadata_returns_the_initialize_arguments() {
+        let (env, client) = setup();
+        assert_eq!(client.decimals(), 6);
+        assert_eq!(client.name(), String::from_str(&env, "Anchor USD"));
+        assert_eq!(client.symbol(), String::from_str(&env, "AUSD"));
+    }
+
+    #[test]
+    fn metadata_before_initialize() {
+        let env = Env::default();
+        let id = env.register(TokenContract, ());
+        let client = TokenContractClient::new(&env, &id);
+        // Non-standard: decimals falls back to 7 instead of failing.
+        assert_eq!(client.decimals(), 7);
+        assert_eq!(client.try_name(), Err(err(ContractError::NotInitialized)));
+        assert_eq!(client.try_symbol(), Err(err(ContractError::NotInitialized)));
+    }
+
+    #[test]
+    fn unknown_holders_and_token_ids_have_zero_balance_and_supply() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        assert_eq!(client.balance_of(&Address::generate(&env), &1), 0);
+        assert_eq!(client.balance_of(&alice, &2), 0);
+        assert_eq!(client.total_supply(&2), 0);
+    }
+
+    #[test]
+    fn balances_are_tracked_per_token_id() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        client.mint(&alice, &2, &50);
+
+        client.transfer(&alice, &bob, &1, &30);
+        assert_eq!(client.balance_of(&alice, &1), 70);
+        assert_eq!(client.balance_of(&alice, &2), 50);
+        assert_eq!(client.balance_of(&bob, &1), 30);
+        assert_eq!(client.balance_of(&bob, &2), 0);
+    }
+
+    #[test]
+    fn transfer_of_the_whole_balance_leaves_zero() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+
+        client.transfer(&alice, &bob, &1, &100);
+        assert_eq!(client.balance_of(&alice, &1), 0);
+        assert_eq!(client.balance_of(&bob, &1), 100);
+        assert_eq!(client.total_supply(&1), 100);
+    }
+
+    #[test]
+    fn transfer_to_self_keeps_the_balance() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+
+        client.transfer(&alice, &alice, &1, &40);
+        assert_eq!(client.balance_of(&alice, &1), 100);
+        assert_eq!(client.total_supply(&1), 100);
+    }
+
+    #[test]
+    fn transfer_rejects_zero_negative_and_overdrawn_amounts() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &0),
+            Err(err(ContractError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &-1),
+            Err(err(ContractError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_transfer(&alice, &bob, &1, &101),
+            Err(err(ContractError::InsufficientBalance))
+        );
+        assert_eq!(client.balance_of(&alice, &1), 100);
+        assert_eq!(client.balance_of(&bob, &1), 0);
+    }
+
+    #[test]
+    fn approve_replaces_the_allowance_instead_of_adding() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+
+        client.approve(&alice, &spender, &1, &100, &NO_EXPIRY);
+        client.approve(&alice, &spender, &1, &40, &NO_EXPIRY);
+        assert_eq!(client.allowance(&alice, &spender, &1), 40);
+    }
+
+    #[test]
+    fn approve_rejects_a_negative_amount() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        assert_eq!(
+            client.try_approve(&alice, &spender, &1, &-1, &NO_EXPIRY),
+            Err(err(ContractError::InvalidAmount))
+        );
+        assert_eq!(client.allowance(&alice, &spender, &1), 0);
+    }
+
+    #[test]
+    fn allowances_are_per_token_id() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        client.mint(&alice, &2, &100);
+
+        client.approve(&alice, &spender, &1, &50, &NO_EXPIRY);
+        assert_eq!(client.allowance(&alice, &spender, &2), 0);
+        assert_eq!(
+            client.try_transfer_from(&spender, &alice, &bob, &2, &1),
+            Err(err(ContractError::InsufficientAllowance))
+        );
+    }
+
+    #[test]
+    fn transfer_from_spends_the_allowance_and_moves_the_balance() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &100);
+        client.approve(&alice, &spender, &1, &60, &NO_EXPIRY);
+
+        client.transfer_from(&spender, &alice, &bob, &1, &25);
+        assert_eq!(client.allowance(&alice, &spender, &1), 35);
+        assert_eq!(client.balance_of(&alice, &1), 75);
+        assert_eq!(client.balance_of(&bob, &1), 25);
+    }
+
+    #[test]
+    fn transfer_from_beyond_the_balance_fails_and_keeps_the_allowance() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let bob = Address::generate(&env);
+        client.mint(&alice, &1, &10);
+        client.approve(&alice, &spender, &1, &50, &NO_EXPIRY);
+
+        assert_eq!(
+            client.try_transfer_from(&spender, &alice, &bob, &1, &20),
+            Err(err(ContractError::InsufficientBalance))
+        );
+        assert_eq!(client.allowance(&alice, &spender, &1), 50);
+        assert_eq!(client.balance_of(&alice, &1), 10);
+    }
+
+    #[test]
+    fn transfer_from_rejects_a_zero_amount() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        let spender = Address::generate(&env);
+        client.mint(&alice, &1, &10);
+        client.approve(&alice, &spender, &1, &5, &NO_EXPIRY);
+
+        assert_eq!(
+            client.try_transfer_from(&spender, &alice, &spender, &1, &0),
+            Err(err(ContractError::InvalidAmount))
+        );
+    }
+
+    #[test]
+    fn burn_beyond_the_balance_fails_and_keeps_the_supply() {
+        let (env, client) = setup();
+        let alice = Address::generate(&env);
+        client.mint(&alice, &1, &10);
+
+        assert_eq!(
+            client.try_burn(&alice, &1, &11),
+            Err(err(ContractError::InsufficientBalance))
+        );
+        assert_eq!(client.balance_of(&alice, &1), 10);
+        assert_eq!(client.total_supply(&1), 10);
+    }
+}
+
+/// ============================================================================
 /// Formal Verification Invariants
 /// ============================================================================
 /// These tests verify critical invariants that must hold for all valid states
