@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import BigNumber from 'bignumber.js';
+import { formatCryptoAmount, formatFiatAmount } from '../lib/amountFormat';
 import {
   AlertCircle,
   AlertTriangle,
@@ -46,10 +48,7 @@ export interface StakingDashboardProps {
 const EARLY_PENALTY_PERCENT = 5; // 5% fee for withdrawing before unlock date
 
 const formatToken = (amount: number): string =>
-  amount.toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  formatCryptoAmount(amount, { decimals: 2, minDecimals: 2, maxDecimals: 2 });
 
 const formatDate = (isoString: string): string => {
   try {
@@ -426,7 +425,7 @@ export const StakingDashboard: React.FC<StakingDashboardProps> = ({
             <span className="ml-1 text-sm font-semibold text-slate-400">{currentAsset}</span>
           </div>
           <div className="mt-2 flex items-center justify-between text-xs text-slate-400">
-            <span>≈ ${(currentStaked * 1.05).toLocaleString('en-US', { maximumFractionDigits: 2 })} USD</span>
+            <span>≈ ${formatFiatAmount(new BigNumber(currentStaked).multipliedBy(1.05), { currency: 'USD', minDecimals: 0, maxDecimals: 2 })} USD</span>
             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-emerald-400">
               {t('staking.active')}
             </span>

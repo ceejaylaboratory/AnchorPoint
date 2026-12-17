@@ -1,4 +1,5 @@
 import BigNumber from 'bignumber.js';
+import { formatAmount } from './amountFormat';
 
 /**
  * Configure BigNumber globally for this module.
@@ -88,10 +89,13 @@ export function computePayoutBreakdown(amount: number, fee: FeeEstimate): Payout
  *   formatTokenAmount(0)          → "0"
  */
 export function formatTokenAmount(amount: number | string): string {
-  const bn = new BigNumber(amount);
-  if (bn.isNaN()) return '0';
-  // toFixed(7) gives us 7dp, then strip trailing zeros
-  return bn.dp(7, BigNumber.ROUND_DOWN).toFixed().replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return formatAmount(amount, {
+    minDecimals: 0,
+    maxDecimals: 7,
+    roundingMode: BigNumber.ROUND_DOWN,
+    useGrouping: false,
+    fallback: '0',
+  });
 }
 
 /**
