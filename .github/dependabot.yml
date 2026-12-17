@@ -4,3 +4,203 @@ updates:
     directory: "/dashboard"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "dashboard"
+    commit-message:
+      prefix: "chore(dashboard)"
+      include: "scope"
+    groups:
+      dashboard-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+        labels:
+          - "dependencies"
+          - "dashboard"
+          - "automerge-safe-patch"
+      dashboard-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+        labels:
+          - "dependencies"
+          - "dashboard"
+      dashboard-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+        labels:
+          - "dependencies"
+          - "dashboard"
+
+  - package-ecosystem: "npm"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "backend"
+    commit-message:
+      prefix: "chore(backend)"
+      include: "scope"
+    groups:
+      backend-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+        labels:
+          - "dependencies"
+          - "backend"
+          - "automerge-safe-patch"
+      backend-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+        labels:
+          - "dependencies"
+          - "backend"
+      backend-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+        labels:
+          - "dependencies"
+          - "backend"
+
+  - package-ecosystem: "cargo"
+    directory: "/contracts"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "contracts"
+    commit-message:
+      prefix: "chore(contracts)"
+      include: "scope"
+    groups:
+      contracts-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+        labels:
+          - "dependencies"
+          - "contracts"
+          - "automerge-safe-patch"
+      contracts-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+        labels:
+          - "dependencies"
+          - "contracts"
+      contracts-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+        labels:
+          - "dependencies"
+          - "contracts"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "contracts"
+    commit-message:
+      prefix: "chore(workspace)"
+      include: "scope"
+    groups:
+      workspace-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+        labels:
+          - "dependencies"
+          - "contracts"
+          - "automerge-safe-patch"
+      workspace-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+        labels:
+          - "dependencies"
+          - "contracts"
+      workspace-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+        labels:
+          - "dependencies"
+          - "contracts"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "chore(ci)"
+      include: "scope"
+    groups:
+      github-actions-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+        labels:
+          - "dependencies"
+          - "github-actions"
+          - "automerge-safe-patch"
+      github-actions-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+        labels:
+          - "dependencies"
+          - "github-actions"
+      github-actions-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+        labels:
+          - "dependencies"
+          - "github-actions"
