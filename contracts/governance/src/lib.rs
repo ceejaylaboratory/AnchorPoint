@@ -7,6 +7,10 @@ use soroban_sdk::{
 /// Minimum timelock delay in ledgers (~5s per ledger on Stellar, 48 hours = 48 * 3600 / 5 = 34,560 ledgers).
 pub const MIN_TIMELOCK_DELAY: u32 = 34_560;
 
+/// Ledgers a queued proposal stays executable once its timelock ends (~14 days at 5s per
+/// ledger, 14 * 24 * 3600 / 5 = 241,920 ledgers). After that it expires and can never execute.
+pub const EXECUTION_GRACE_PERIOD: u32 = 241_920;
+
 const TTL_THRESHOLD: u32 = 120_960;
 const TTL_EXTENSION: u32 = 518_400;
 
@@ -35,6 +39,7 @@ pub enum Phase {
     Executed,
     Defeated,
     Cancelled,
+    Expired,
 }
 
 #[contracterror]
@@ -51,6 +56,7 @@ pub enum GovernanceError {
     InvalidTimelockDelay = 9,
     CyclicalDelegation = 10,
     SelfDelegation = 11,
+    ProposalExpired = 12,
 }
 
 #[contracttype]
@@ -462,6 +468,13 @@ impl GovernanceContract {
         if current_ledger < proposal.executable_after_ledger {
             return Err(GovernanceError::TimelockNotExpired);
         }
+        if current_ledger
+            > proposal
+                .executable_after_ledger
+                .saturating_add(EXECUTION_GRACE_PERIOD)
+        {
+            return Err(GovernanceError::ProposalExpired);
+        }
 
         let threshold: u32 = env
             .storage()
@@ -609,11 +622,14 @@ impl GovernanceContract {
         if prop.status == Phase::Executed {
             return Phase::Executed;
         }
+        let current_ledger = env.ledger().sequence();
         if prop.status == Phase::Queued {
+            if current_ledger > prop.executable_after_ledger.saturating_add(EXECUTION_GRACE_PERIOD) {
+                return Phase::Expired;
+            }
             return Phase::Queued;
         }
 
-        let current_ledger = env.ledger().sequence();
         if current_ledger < prop.voting_start {
             return Phase::Draft;
         }

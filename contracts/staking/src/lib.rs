@@ -1085,4 +1085,62 @@ mod tests {
         );
         assert_eq!(res, 10_000);
     }
+
+    // ── Double-claim protection (Issue #1805) ───────────────────────────────
+
+    #[test]
+    fn test_claim_twice_pays_once() {
+        let (env, contract_id, admin, alice, _bob, rwd1, _rwd2) = setup();
+        let client = MultiTokenStakingClient::new(&env, &contract_id);
+        let rwd1_client = TokenClient::new(&env, &rwd1);
+
+        client.stake(&alice, &500_000);
+        client.deposit_rewards(&admin, &rwd1, &1_000);
+
+        assert_eq!(client.claim(&alice, &rwd1), 1_000);
+        assert_eq!(client.claim(&alice, &rwd1), 0);
+        assert_eq!(rwd1_client.balance(&alice), 1_000);
+    }
+
+    #[test]
+    fn test_claim_after_claim_all_pays_nothing() {
+        let (env, contract_id, admin, alice, _bob, rwd1, rwd2) = setup();
+        let client = MultiTokenStakingClient::new(&env, &contract_id);
+
+        client.stake(&alice, &500_000);
+        client.deposit_rewards(&admin, &rwd1, &1_000);
+        client.deposit_rewards(&admin, &rwd2, &2_000);
+
+        client.claim_all(&alice);
+        assert_eq!(client.claim(&alice, &rwd1), 0);
+        assert_eq!(client.claim(&alice, &rwd2), 0);
+        assert_eq!(TokenClient::new(&env, &rwd1).balance(&alice), 1_000);
+        assert_eq!(TokenClient::new(&env, &rwd2).balance(&alice), 2_000);
+    }
+
+    #[test]
+    fn test_rewards_accrued_before_unstake_claimable_once() {
+        let (env, contract_id, admin, alice, _bob, rwd1, _rwd2) = setup();
+        let client = MultiTokenStakingClient::new(&env, &contract_id);
+        let rwd1_client = TokenClient::new(&env, &rwd1);
+
+        client.stake(&alice, &500_000);
+        client.deposit_rewards(&admin, &rwd1, &1_000);
+        client.unstake(&alice, &500_000);
+
+        assert_eq!(client.claim(&alice, &rwd1), 1_000);
+        assert_eq!(client.claim(&alice, &rwd1), 0);
+        assert_eq!(rwd1_client.balance(&alice), 1_000);
+    }
+
+    #[test]
+    fn test_unstake_more_than_staked_rejected() {
+        let (env, contract_id, _admin, alice, _bob, _rwd1, _rwd2) = setup();
+        let client = MultiTokenStakingClient::new(&env, &contract_id);
+
+        client.stake(&alice, &500_000);
+        let res = client.try_unstake(&alice, &500_001);
+        assert_eq!(res, Err(Ok(Error::InsufficientStake)));
+        assert_eq!(client.stake_of(&alice), 500_000);
+    }
 }
