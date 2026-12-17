@@ -517,16 +517,20 @@ impl StakingContract {
         let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         let token_client = token::Client::new(&env, &token_addr);
 
+        // Effects before interactions: the stake is cleared before either
+        // transfer, matching `withdraw`. The token contract is untrusted — a
+        // fee-on-transfer or callback-capable token re-enters this contract
+        // during `transfer`, and a still-present stake record would let the
+        // re-entrant call withdraw the same principal again.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Stake(user.clone()));
+
         // Transfer 90% to user
         token_client.transfer(&env.current_contract_address(), &user, &amount_to_user);
 
         // Transfer 10% penalty to penalty pool
         token_client.transfer(&env.current_contract_address(), &penalty_pool, &penalty);
-
-        // Reset user stake balance
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Stake(user.clone()));
 
         env.events().publish(
             (symbol_short!("staking"), symbol_short!("emergency")),
@@ -1450,6 +1454,28 @@ mod tests {
         let info = client.get_stake_info(&user);
         assert_eq!(info.amount, 0);
         assert_eq!(info.accumulated_rewards, 0);
+    }
+
+    #[test]
+    fn test_emergency_withdraw_cannot_move_the_same_principal_twice() {
+        let (env, client, _admin, token_id) = setup();
+        let user = Address::generate(&env);
+        let penalty_pool = Address::generate(&env);
+        let token_client = token::Client::new(&env, &token_id);
+        StellarAssetClient::new(&env, &token_id).mint(&user, &10000);
+
+        client.set_penalty_pool(&penalty_pool);
+        client.stake(&user, &1000, &0);
+
+        client.emergency_withdraw(&user);
+
+        // The stake record is cleared before the two transfers, so anything that
+        // reaches this contract again during the payout — a callback-capable token
+        // being the realistic case — sees an empty position instead of the balance
+        // it is about to be paid.
+        assert!(client.try_emergency_withdraw(&user).is_err());
+        assert_eq!(token_client.balance(&user), 9000 + 900);
+        assert_eq!(token_client.balance(&penalty_pool), 100);
     }
 
     #[test]

@@ -239,8 +239,8 @@ impl FlashLoanProvider {
     ///
     /// The lock is held across the untrusted borrower callback and only released
     /// after the post-callback repayment verification completes, so a malicious
-    /// receiver cannot recursively re-enter `flash_loan`/`flash_loan_batch` and
-    /// drain the pool.
+    /// receiver cannot recursively re-enter `flash_loan`, `flash_loan_multi` or
+    /// `flash_loan_batch` and drain the pool.
     fn acquire_reentrancy_lock(env: &Env) {
         if env.storage().instance().has(&DataKey::ReentrancyLock) {
             panic!("Reentrancy detected: flash loan already in progress");
@@ -339,6 +339,11 @@ impl FlashLoanProvider {
             }
         }
 
+        // Acquire the reentrancy lock before the first token transfer: the batch
+        // callback below is untrusted and could otherwise open a nested
+        // flash_loan_multi whose repayments are counted against this batch.
+        Self::acquire_reentrancy_lock(&env);
+
         let fee_bps = Self::get_fee_bps(env.clone());
         let provider_address = env.current_contract_address();
 
@@ -392,7 +397,10 @@ impl FlashLoanProvider {
             }
         }
 
-        // 5. Emit batch event
+        // 6. Release the lock only after every repayment has been verified.
+        Self::release_reentrancy_lock(&env);
+
+        // 7. Emit batch event
         env.events()
             .publish((symbol_short!("fl_multi"), receiver), loan_details);
     }
