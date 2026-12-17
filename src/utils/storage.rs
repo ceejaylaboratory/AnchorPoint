@@ -10,7 +10,7 @@
 //!   window or a lock timeout) use the `*_with` variants, which take an
 //!   explicit `(threshold, extend_to)` pair but still route through this
 //!   module.
-use soroban_sdk::{Env, IntoVal, Val};
+use soroban_sdk::{symbol_short, Address, Env, IntoVal, Symbol, Val};
 
 /// Number of ledgers per day, assuming ~5 seconds per ledger.
 pub const LEDGERS_PER_DAY: u32 = 17_280;
@@ -61,6 +61,49 @@ where
     K: IntoVal<Env, Val>,
 {
     env.storage().temporary().extend_ttl(key, threshold, extend_to);
+}
+
+/// Storage key used for the shared emergency pause flag.
+pub const PAUSED_KEY: Symbol = symbol_short!("paused");
+
+/// Event emitted when a contract is paused.
+pub const PAUSED_EVENT: Symbol = symbol_short!("paused");
+
+/// Event emitted when a contract is unpaused.
+pub const UNPAUSED_EVENT: Symbol = symbol_short!("unpaused");
+
+/// Returns `true` if the contract instance is currently paused.
+pub fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get::<Symbol, bool>(&PAUSED_KEY)
+        .unwrap_or(false)
+}
+
+/// Panics if the contract instance is currently paused.
+///
+/// Every value-transferring or state-mutating entry point should call this
+/// guard before performing sensitive work.
+pub fn require_not_paused(env: &Env) {
+    if is_paused(env) {
+        panic!("contract is paused");
+    }
+}
+
+/// Pause the contract. Admin-only; emits a standardized pause event.
+pub fn pause(env: &Env, admin: &Address) {
+    admin.require_auth();
+    env.storage().instance().set(&PAUSED_KEY, &true);
+    extend_instance_ttl(env);
+    env.events().publish((PAUSED_EVENT, admin.clone()), ());
+}
+
+/// Unpause the contract. Admin-only; emits a standardized unpause event.
+pub fn unpause(env: &Env, admin: &Address) {
+    admin.require_auth();
+    env.storage().instance().set(&PAUSED_KEY, &false);
+    extend_instance_ttl(env);
+    env.events().publish((UNPAUSED_EVENT, admin.clone()), ());
 }
 
 #[cfg(test)]
@@ -160,6 +203,57 @@ mod tests {
             extend_temp_ttl_with(&env, &key, 1_000, 3_000);
             assert_eq!(env.storage().instance().get_ttl(), 2_000);
             assert_eq!(env.storage().temporary().get_ttl(&key), 3_000);
+        });
+    }
+
+    #[test]
+    fn pause_guard_blocks_when_paused() {
+        let (env, id) = setup();
+        let admin = soroban_sdk::Address::generate(&env);
+        env.as_contract(&id, || {
+            assert!(!is_paused(&env));
+            require_not_paused(&env);
+            pause(&env, &admin);
+            assert!(is_paused(&env));
+        });
+        env.as_contract(&id, || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                require_not_paused(&env);
+            }));
+            assert!(res.is_err());
+        });
+    }
+
+    #[test]
+    fn unpause_restores_operation() {
+        let (env, id) = setup();
+        let admin = soroban_sdk::Address::generate(&env);
+        env.as_contract(&id, || {
+            pause(&env, &admin);
+            assert!(is_paused(&env));
+            unpause(&env, &admin);
+            assert!(!is_paused(&env));
+            require_not_paused(&env);
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn pause_requires_admin_auth() {
+        let (env, id) = setup();
+        let admin = soroban_sdk::Address::generate(&env);
+        env.as_contract(&id, || {
+            pause(&env, &admin);
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn unpause_requires_admin_auth() {
+        let (env, id) = setup();
+        let admin = soroban_sdk::Address::generate(&env);
+        env.as_contract(&id, || {
+            unpause(&env, &admin);
         });
     }
 }

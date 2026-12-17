@@ -62,6 +62,26 @@ pub struct FundsReleasedEvent {
     pub amount: i128,
 }
 
+/// Emitted when a contract is paused by an admin for incident response.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PausedEvent {
+    /// The admin address that paused the contract
+    pub admin: Address,
+    /// Ledger timestamp when the contract was paused (in seconds)
+    pub timestamp: u64,
+}
+
+/// Emitted when a contract is unpaused by an admin.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnpausedEvent {
+    /// The admin address that unpaused the contract
+    pub admin: Address,
+    /// Ledger timestamp when the contract was unpaused (in seconds)
+    pub timestamp: u64,
+}
+
 /// Cross-contract event wrapper for the Event Hub
 /// Captures an event from another contract for re-emission and off-chain indexing
 #[contracttype]
@@ -89,6 +109,8 @@ pub enum AnchorEvent {
     ProposalExecuted(ProposalExecutedEvent),
     FundsReleased(FundsReleasedEvent),
     CrossContractEvent(CrossContractEvent),
+    Paused(PausedEvent),
+    Unpaused(UnpausedEvent),
 }
 
 /// A trait for standardized event emission.
@@ -113,6 +135,8 @@ pub fn emit_event(env: &Env, event: AnchorEvent) {
         AnchorEvent::ProposalExecuted(_) => symbol_short!("prop_exe"),
         AnchorEvent::FundsReleased(_) => symbol_short!("release"),
         AnchorEvent::CrossContractEvent(_) => symbol_short!("xcontract"),
+        AnchorEvent::Paused(_) => symbol_short!("paused"),
+        AnchorEvent::Unpaused(_) => symbol_short!("unpaused"),
     };
 
     env.events()
@@ -162,6 +186,68 @@ mod tests {
                         &env,
                         symbol_short!("anchor").into_val(&env),
                         symbol_short!("deposit").into_val(&env),
+                    ],
+                    event.clone().into_val(&env)
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn test_emit_paused() {
+        let env = Env::default();
+        let id = env.register(DummyContract, ());
+        let client = DummyContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let event = AnchorEvent::Paused(PausedEvent {
+            admin: admin.clone(),
+            timestamp: 1_700_000_000,
+        });
+
+        client.emit_test_event(&event);
+
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    vec![
+                        &env,
+                        symbol_short!("anchor").into_val(&env),
+                        symbol_short!("paused").into_val(&env),
+                    ],
+                    event.clone().into_val(&env)
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn test_emit_unpaused() {
+        let env = Env::default();
+        let id = env.register(DummyContract, ());
+        let client = DummyContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let event = AnchorEvent::Unpaused(UnpausedEvent {
+            admin: admin.clone(),
+            timestamp: 1_700_000_100,
+        });
+
+        client.emit_test_event(&event);
+
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    vec![
+                        &env,
+                        symbol_short!("anchor").into_val(&env),
+                        symbol_short!("unpaused").into_val(&env),
                     ],
                     event.clone().into_val(&env)
                 )

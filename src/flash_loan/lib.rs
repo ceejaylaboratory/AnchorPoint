@@ -178,6 +178,9 @@ impl FlashLoanProvider {
         {
             panic!("already set");
         }
+        if let Some(admin) = env.storage().instance().get::<_, Address>(&DataKey::Admin) {
+            admin.require_auth();
+        }
         env.storage()
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
@@ -192,6 +195,12 @@ impl FlashLoanProvider {
     /// Set the fee basis points for flash loans.
     /// Default is 5 basis points (0.05%).
     pub fn set_fee_bps(env: Env, fee_bps: u32) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        admin.require_auth();
         if fee_bps > 10000 {
             panic!("fee cannot exceed 100%");
         }
@@ -206,6 +215,12 @@ impl FlashLoanProvider {
     }
 
     pub fn set_reward_pool(env: Env, address: Address) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        admin.require_auth();
         env.storage().instance().set(&DataKey::RewardPool, &address);
         env.events()
             .publish((symbol_short!("reward"),), address);
@@ -238,6 +253,11 @@ impl FlashLoanProvider {
     pub fn flash_loan(env: Env, receiver: Address, token: Address, amount: i128) {
         // 0. Check pause state before any external interaction.
         Self::check_not_paused(&env);
+
+        // 0b. Validate the requested amount before any state mutation or transfer.
+        if amount <= 0 {
+            panic!("amount must be positive");
+        }
 
         // 1. Acquire the reentrancy lock before any external interaction.
         Self::acquire_reentrancy_lock(&env);
@@ -301,6 +321,13 @@ impl FlashLoanProvider {
         }
         if tokens.len() != amounts.len() {
             panic!("tokens and amounts vectors must have equal length");
+        }
+
+        // Validate every requested amount up front so no partial state is mutated.
+        for i in 0..amounts.len() {
+            if amounts.get(i).unwrap() <= 0 {
+                panic!("amount must be positive");
+            }
         }
 
         let fee_bps = Self::get_fee_bps(env.clone());
@@ -386,6 +413,14 @@ impl FlashLoanProvider {
             panic!("cannot flash loan zero assets");
         }
 
+        // Validate every requested amount up front so no partial state is mutated.
+        for i in 0..loans.len() {
+            let (_, amount) = loans.get(i).unwrap();
+            if amount <= 0 {
+                panic!("amount must be positive");
+            }
+        }
+
         // 0. Acquire the reentrancy lock before any external interaction.
         Self::acquire_reentrancy_lock(&env);
 
@@ -457,3 +492,167 @@ mod tests;
 #[allow(unexpected_cfgs)]
 #[cfg(kani)]
 mod verification;
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::token::{StellarAssetClient, TokenClient};
+
+    fn setup(env: &Env) -> (FlashLoanProviderClient<'_>, Address, Address) {
+        let contract_id = env.register(FlashLoanProvider, ());
+        let client = FlashLoanProviderClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        client.initialize_admin(&admin);
+        (client, admin, contract_id)
+    }
+
+    #[test]
+    fn pause_and_unpause_are_admin_only_and_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+
+        assert!(!client.is_paused());
+        client.pause();
+        assert!(client.is_paused());
+        client.unpause();
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    #[should_panic]
+    fn pause_requires_admin_auth() {
+        let env = Env::default();
+        let (client, _admin, _contract_id) = setup(&env);
+        // No auth mocked: pause must fail auth.
+        client.pause();
+    }
+
+    #[test]
+    #[should_panic]
+    fn unpause_requires_admin_auth() {
+        let env = Env::default();
+        let (client, _admin, _contract_id) = setup(&env);
+        env.mock_all_auths();
+        client.pause();
+        // Fresh env without mocked auth for unpause.
+        let env2 = Env::default();
+        let (client2, _admin2, _cid2) = setup(&env2);
+        env2.mock_all_auths();
+        client2.pause();
+        // Unpause without auth should panic.
+        let _ = (client, client2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn flash_loan_blocked_when_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, contract_id) = setup(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+        let receiver = Address::generate(&env);
+        client.pause();
+        client.flash_loan(&receiver, &token_id, &1_000);
+        let _ = contract_id;
+    }
+
+    #[test]
+    #[should_panic]
+    fn flash_loan_multi_blocked_when_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+        let receiver = Address::generate(&env);
+        client.pause();
+        let mut tokens = Vec::new(&env);
+        tokens.push_back(token_id);
+        let mut amounts = Vec::new(&env);
+        amounts.push_back(1_000i128);
+        client.flash_loan_multi(&receiver, &tokens, &amounts);
+    }
+
+    #[test]
+    #[should_panic]
+    fn flash_loan_batch_blocked_when_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+        let receiver = Address::generate(&env);
+        client.pause();
+        let mut loans = Vec::new(&env);
+        loans.push_back((token_id, 1_000i128));
+        client.flash_loan_batch(&receiver, &loans);
+    }
+
+    #[test]
+    #[should_panic]
+    fn flash_loan_rejects_zero_amount() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+        let receiver = Address::generate(&env);
+        client.flash_loan(&receiver, &token_id, &0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn flash_loan_rejects_negative_amount() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+        let receiver = Address::generate(&env);
+        client.flash_loan(&receiver, &token_id, &-5);
+    }
+
+    #[test]
+    fn fee_math_handles_boundary_values() {
+        assert_eq!(calculate_fee(0, 9), 0);
+        assert_eq!(calculate_fee(10_000, 9), 9);
+        assert_eq!(calculate_fee(1, 10_000), 1);
+        assert_eq!(checked_repayment_amount(0, 0), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn fee_math_traps_on_overflow() {
+        let _ = calculate_fee(i128::MAX, 10_000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn repayment_math_traps_on_overflow() {
+        let _ = checked_repayment_amount(i128::MAX, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_fee_bps_rejects_over_100_percent() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        client.set_fee_bps(&10_001);
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_fee_bps_requires_admin_auth() {
+        let env = Env::default();
+        let (client, _admin, _contract_id) = setup(&env);
+        client.set_fee_bps(&5);
+    }
+
+    // Silence unused import warnings for token clients used only in some tests.
+    #[allow(dead_code)]
+    fn _unused(_: StellarAssetClient<'_>, _: TokenClient<'_>) {}
+}

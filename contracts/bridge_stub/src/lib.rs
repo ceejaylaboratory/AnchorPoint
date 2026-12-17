@@ -14,6 +14,8 @@ pub enum DataKey {
     RelayerKey,
     /// Processed message hashes for replay protection (BytesN<32> -> bool).
     Processed(BytesN<32>),
+    /// Emergency pause flag (bool).
+    Paused,
 }
 
 /// Client for cross-contract invocation of the Bridge Stub contract.
@@ -112,6 +114,7 @@ impl BridgeStub {
         dest_recipient: BytesN<32>,
     ) {
         user.require_auth();
+        Self::require_not_paused(&env);
         assert!(amount > 0, "amount must be positive");
 
         let bridge_token: Address = env
@@ -152,6 +155,8 @@ impl BridgeStub {
         signature: BytesN<64>,
     ) {
         relayer.require_auth();
+        Self::require_not_paused(&env);
+        assert!(amount > 0, "amount must be positive");
 
         // Verify the relayer address matches the registered one.
         let authorized_relayer: Address = env
@@ -232,6 +237,51 @@ impl BridgeStub {
         env.storage()
             .persistent()
             .has(&DataKey::Processed(message_hash))
+    }
+
+    /// Returns whether the bridge is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Emergency pause (admin only). Blocks burn and mint operations.
+    pub fn pause(env: Env, admin: Address) {
+        admin.require_auth();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap();
+        assert_eq!(admin, current_admin, "not authorized");
+
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish((symbol_short!("br_pause"), admin), ());
+    }
+
+    /// Unpause the bridge (admin only).
+    pub fn unpause(env: Env, admin: Address) {
+        admin.require_auth();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap();
+        assert_eq!(admin, current_admin, "not authorized");
+
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events().publish((symbol_short!("br_unpaus"), admin), ());
+    }
+
+    fn require_not_paused(env: &Env) {
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false);
+        assert!(!paused, "bridge is paused");
     }
 }
 
@@ -416,5 +466,116 @@ mod tests {
 
         // rogue_relayer is not the registered relayer → must be rejected.
         bridge_client.mint(&rogue_relayer, &recipient, &100, &1, &1, &message_hash, &signature);
+    }
+
+    // -----------------------------------------------------------------------
+    // Pause / unpause tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_pause_and_unpause_by_admin() {
+        let (env, bridge_client, admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        assert!(!bridge_client.is_paused());
+
+        bridge_client.pause(&admin);
+        assert!(bridge_client.is_paused());
+
+        bridge_client.unpause(&admin);
+        assert!(!bridge_client.is_paused());
+    }
+
+    #[test]
+    #[should_panic(expected = "not authorized")]
+    fn test_pause_by_non_admin_is_rejected() {
+        let (env, bridge_client, _admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let attacker = Address::generate(&env);
+        bridge_client.pause(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "not authorized")]
+    fn test_unpause_by_non_admin_is_rejected() {
+        let (env, bridge_client, admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let attacker = Address::generate(&env);
+        bridge_client.pause(&admin);
+        bridge_client.unpause(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "bridge is paused")]
+    fn test_burn_blocked_when_paused() {
+        let (env, bridge_client, admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let user = Address::generate(&env);
+        let dest_recipient = BytesN::from_array(&env, &[7u8; 32]);
+
+        bridge_client.pause(&admin);
+        bridge_client.burn(&user, &100, &2, &dest_recipient);
+    }
+
+    #[test]
+    #[should_panic(expected = "bridge is paused")]
+    fn test_mint_blocked_when_paused() {
+        let (env, bridge_client, admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+        let message_hash = BytesN::from_array(&env, &[0x42u8; 32]);
+        let signature = sign(&env, &secret, &message_hash.to_array());
+
+        bridge_client.pause(&admin);
+        bridge_client.mint(&relayer, &recipient, &100, &1, &1, &message_hash, &signature);
+    }
+
+    #[test]
+    fn test_operations_resume_after_unpause() {
+        let (env, bridge_client, admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+        let message_hash = BytesN::from_array(&env, &[0x43u8; 32]);
+        let signature = sign(&env, &secret, &message_hash.to_array());
+
+        bridge_client.pause(&admin);
+        bridge_client.unpause(&admin);
+        bridge_client.mint(&relayer, &recipient, &100, &1, &1, &message_hash, &signature);
+        assert!(bridge_client.is_processed(&message_hash));
+    }
+
+    // -----------------------------------------------------------------------
+    // Boundary / validation tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn test_burn_zero_amount_rejected() {
+        let (env, bridge_client, _admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let user = Address::generate(&env);
+        let dest_recipient = BytesN::from_array(&env, &[7u8; 32]);
+        bridge_client.burn(&user, &0, &2, &dest_recipient);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn test_burn_negative_amount_rejected() {
+        let (env, bridge_client, _admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let user = Address::generate(&env);
+        let dest_recipient = BytesN::from_array(&env, &[7u8; 32]);
+        bridge_client.burn(&user, &-1, &2, &dest_recipient);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn test_mint_zero_amount_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+        let message_hash = BytesN::from_array(&env, &[0x44u8; 32]);
+        let signature = sign(&env, &secret, &message_hash.to_array());
+        bridge_client.mint(&relayer, &recipient, &0, &1, &1, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn test_mint_negative_amount_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+        let message_hash = BytesN::from_array(&env, &[0x45u8; 32]);
+        let signature = sign(&env, &secret, &message_hash.to_array());
+        bridge_client.mint(&relayer, &recipient, &-100, &1, &1, &message_hash, &signature);
     }
 }

@@ -682,6 +682,26 @@ impl CircuitBreaker {
             || Self::is_in_cooldown(env)
     }
 
+    /// Shared pausable guard for value-transfer / state-mutating entry points.
+    ///
+    /// Integrators call this at the top of sensitive operations. It panics
+    /// when the breaker is engaged at any tier or a volume-spike cooldown is
+    /// active, blocking the operation.
+    pub fn require_not_paused(env: Env) {
+        assert!(!Self::is_paused(env), "protocol is paused");
+    }
+
+    /// Guard for swap flows: blocks when the tier is `SwapOnly` or `All`.
+    pub fn require_swaps_enabled(env: Env) {
+        assert!(!Self::is_swap_paused(env), "swaps are paused");
+    }
+
+    /// Guard for withdrawal flows: blocks when the tier is `WithdrawOnly` or
+    /// `All`.
+    pub fn require_withdrawals_enabled(env: Env) {
+        assert!(!Self::is_withdraw_paused(env), "withdrawals are paused");
+    }
+
     /// Returns true while a volume-spike cooldown is in effect.
     pub fn is_in_cooldown(env: Env) -> bool {
         env.ledger().timestamp() < Self::get_cooldown_until(env)
@@ -1814,5 +1834,136 @@ mod tests {
         let env = Env::default();
         let (_, c) = setup_spike(&env);
         c.set_spike_multiplier_bps(&Address::generate(&env), &20_000i128);
+    }
+
+    // ── Shared pausable guard ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_guards_pass_when_not_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_admin, c) = setup_cb(&env);
+
+        // None of the guards should panic while the breaker is disengaged.
+        c.require_not_paused();
+        c.require_swaps_enabled();
+        c.require_withdrawals_enabled();
+    }
+
+    #[test]
+    #[should_panic(expected = "protocol is paused")]
+    fn test_require_not_paused_blocks_when_tripped() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, c) = setup_cb(&env);
+
+        c.trip(&admin, &PauseTier::SwapOnly);
+        c.require_not_paused();
+    }
+
+    #[test]
+    #[should_panic(expected = "swaps are paused")]
+    fn test_require_swaps_enabled_blocks_on_swap_only() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, c) = setup_cb(&env);
+
+        c.trip(&admin, &PauseTier::SwapOnly);
+        // Withdrawals remain allowed at this tier.
+        c.require_withdrawals_enabled();
+        c.require_swaps_enabled();
+    }
+
+    #[test]
+    #[should_panic(expected = "withdrawals are paused")]
+    fn test_require_withdrawals_enabled_blocks_on_withdraw_only() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, c) = setup_cb(&env);
+
+        c.trip(&admin, &PauseTier::WithdrawOnly);
+        // Swaps remain allowed at this tier.
+        c.require_swaps_enabled();
+        c.require_withdrawals_enabled();
+    }
+
+    #[test]
+    #[should_panic(expected = "protocol is paused")]
+    fn test_require_not_paused_blocks_during_cooldown() {
+        let env = Env::default();
+        let (_admin, c) = setup_spike(&env);
+
+        c.record_volume(&400_000i128);
+        c.require_not_paused();
+    }
+
+    #[test]
+    fn test_guards_pass_again_after_unpause() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, c) = setup_cb(&env);
+
+        c.trip(&admin, &PauseTier::All);
+        c.unpause(&admin);
+
+        c.require_not_paused();
+        c.require_swaps_enabled();
+        c.require_withdrawals_enabled();
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not admin")]
+    fn test_initiate_unpause_by_non_admin_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, c) = setup_cb(&env);
+        let rando = Address::generate(&env);
+
+        c.trip(&admin, &PauseTier::All);
+        c.initiate_unpause(&rando, &PauseTier::None);
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not admin")]
+    fn test_cancel_unpause_by_non_admin_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, c) = setup_cb(&env);
+        let rando = Address::generate(&env);
+
+        c.trip(&admin, &PauseTier::All);
+        c.initiate_unpause(&admin, &PauseTier::None);
+        c.cancel_unpause(&rando);
+    }
+
+    #[test]
+    fn test_trip_emits_tripped_event() {
+        use soroban_sdk::{testutils::Events, vec as svec};
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let oracle = Address::generate(&env);
+        let id = env.register(CircuitBreaker, ());
+        let c = CircuitBreakerClient::new(&env, &id);
+        c.initialize(&admin, &oracle, &3600u64, &500i128);
+
+        c.trip(&admin, &PauseTier::All);
+
+        assert_eq!(
+            env.events().all(),
+            svec![
+                &env,
+                (
+                    id.clone(),
+                    svec![
+                        &env,
+                        symbol_short!("tripped").into_val(&env),
+                        PauseTier::All.into_val(&env),
+                    ],
+                    (admin.clone(), TriggerSource::Governance).into_val(&env),
+                )
+            ]
+        );
     }
 }
