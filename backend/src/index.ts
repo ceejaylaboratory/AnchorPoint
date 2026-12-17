@@ -61,6 +61,8 @@ import { feeReportWorker } from './workers/fee-report.worker';
 import contractQueueService from './services/contract-queue.service';
 import { checkMigrationsOnStartup } from './services/migration-check.service';
 import { notifyServerStarted } from './services/startup-notify.service';
+import * as Sentry from '@sentry/node';
+import { httpRequestsTotal } from './utils/metrics';
 
 // Prefer IPv4 for DNS resolution. Docker's embedded DNS can stall on AAAA lookups
 // for container hostnames (stellar-core, soroban-rpc), causing ETIMEDOUT/ENOTFOUND
@@ -193,6 +195,105 @@ async function gracefulShutdown(signal: string): Promise<void> {
 process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
 process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
 
+// Optional Sentry error tracking (#1838). No-op when SENTRY_DSN is not configured.
+const SENTRY_DSN = process.env.SENTRY_DSN;
+const SENTRY_ENABLED = Boolean(SENTRY_DSN);
+
+const SENSITIVE_KEY_PATTERN = /(authorization|cookie|secret|password|passwd|token|api[_-]?key|private[_-]?key|wallet|seed|mnemonic|signing[_-]?key|jwt)/i;
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const STELLAR_SECRET_PATTERN = /\bS[A-Z2-7]{55}\b/g;
+const REDACTED = '[REDACTED]';
+
+function scrubString(value: string): string {
+  return value
+    .replace(EMAIL_PATTERN, REDACTED)
+    .replace(STELLAR_SECRET_PATTERN, REDACTED);
+}
+
+function scrubValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) {
+    return REDACTED;
+  }
+  if (typeof value === 'string') {
+    return scrubString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubValue(item, depth + 1));
+  }
+  if (value && typeof value === 'object') {
+    const result: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_PATTERN.test(key)) {
+        result[key] = REDACTED;
+      } else {
+        result[key] = scrubValue(val, depth + 1);
+      }
+    }
+    return result;
+  }
+  return value;
+}
+
+function scrubSentryEvent(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
+  if (event.request) {
+    if (event.request.headers) {
+      event.request.headers = scrubValue(event.request.headers) as Record<string, string>;
+    }
+    if (event.request.cookies) {
+      event.request.cookies = REDACTED as unknown as Record<string, string>;
+    }
+    if (event.request.data) {
+      event.request.data = scrubValue(event.request.data);
+    }
+    if (event.request.query_string) {
+      event.request.query_string = scrubString(String(event.request.query_string));
+    }
+    delete event.request.env;
+  }
+  if (event.user) {
+    event.user = {
+      id: event.user.id,
+    };
+  }
+  if (event.extra) {
+    event.extra = scrubValue(event.extra) as Record<string, unknown>;
+  }
+  if (event.contexts) {
+    event.contexts = scrubValue(event.contexts) as Record<string, unknown>;
+  }
+  if (event.breadcrumbs) {
+    event.breadcrumbs = event.breadcrumbs.map((breadcrumb) => ({
+      ...breadcrumb,
+      message: breadcrumb.message ? scrubString(breadcrumb.message) : breadcrumb.message,
+      data: breadcrumb.data ? (scrubValue(breadcrumb.data) as Record<string, unknown>) : breadcrumb.data,
+    }));
+  }
+  return event;
+}
+
+if (SENTRY_ENABLED) {
+  Sentry.init({
+    dsn: SENTRY_DSN,
+    environment: process.env.SENTRY_ENVIRONMENT || config.NODE_ENV || process.env.NODE_ENV || 'development',
+    release: process.env.SENTRY_RELEASE || process.env.APP_VERSION,
+    tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0),
+    sendDefaultPii: false,
+    beforeSend: (event) => scrubSentryEvent(event),
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    Sentry.captureException(reason);
+  });
+
+  process.on('uncaughtException', (error) => {
+    Sentry.captureException(error);
+  });
+
+  logger.info('Sentry error tracking enabled');
+} else {
+  logger.info('Sentry error tracking disabled (SENTRY_DSN not configured)');
+}
+
 // Initialize Notification Engine
 notificationService.registerProvider(NotificationType.EMAIL, createEmailProvider());
 notificationService.registerProvider(NotificationType.SMS, createSmsProvider());
@@ -224,6 +325,18 @@ app.use(
 );
 app.use(securityHeadersMiddleware);
 app.use(tracingMiddleware);
+app.use((req: Request, res: Response, next) => {
+  res.on('finish', () => {
+    const routePath = (req.route?.path as string | undefined) || req.baseUrl || req.path || 'unknown';
+    const statusClass = `${Math.floor(res.statusCode / 100)}xx`;
+    httpRequestsTotal.inc({
+      method: req.method,
+      route: routePath,
+      status_class: statusClass,
+    });
+  });
+  next();
+});
 const PORT = config.PORT;
 
 const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.PRODUCTION_CORS_ORIGINS || '';
@@ -638,6 +751,11 @@ app.use('/api/recurring-payments', recurringPaymentsRouter);
 // BullMQ queue monitoring dashboard (#362) — admin-only in production
 app.use('/api/queue-dashboard', queueDashboardRouter);
 
+// Sentry error handler must be registered before the custom error handler.
+if (SENTRY_ENABLED) {
+  Sentry.setupExpressErrorHandler(app);
+}
+
 // Global error handling middleware (must be last)
 app.use(errorHandler);
 
@@ -700,6 +818,9 @@ if (process.env.NODE_ENV !== 'test') {
       });
   })().catch((error) => {
     logger.error('Fatal startup error during secret hydration:', error);
+    if (SENTRY_ENABLED) {
+      Sentry.captureException(error);
+    }
     process.exit(1);
   });
 }

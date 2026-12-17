@@ -28,6 +28,11 @@ import {
 import { config } from '../../config/env';
 import { NetworkType } from '../../config/networks';
 import logger from '../../utils/logger';
+import { metrics } from '../../utils/metrics';
+
+const recordAuthFailure = (reason: string): void => {
+  metrics.incrementAuthFailures(reason);
+};
 
 // RFC 1123 compliant hostname: no consecutive dots/hyphens, labels must start/end with alphanumeric
 const CLIENT_DOMAIN_REGEX = /^(?!-)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.(?!-)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?!-)(?:[a-zA-Z]{2,}|xn--[a-zA-Z0-9]+)(?:-[a-zA-Z0-9]+)*$/;
@@ -305,6 +310,7 @@ export const getToken = async (
       // The signature was valid but timeBounds.maxTime has passed: the
       // challenge can never be redeemed, so drop it and reject the replay.
       await removeChallenge(redisService, account);
+      recordAuthFailure('expired_token');
       return res.status(401).json({
         error: 'challenge_expired'
       });
@@ -386,6 +392,7 @@ export const refreshToken = async (
   const candidateRefreshToken = bodyRefreshToken || bearerToken;
 
   if (!candidateRefreshToken) {
+    recordAuthFailure('invalid_credentials');
     return res.status(401).json({ error: 'Missing or invalid refresh token' });
   }
 
@@ -431,17 +438,20 @@ export const refreshToken = async (
       return res.json(response);
     }
 
+    recordAuthFailure('expired_token');
     return res.status(401).json({ error: 'Invalid or expired refresh token' });
   } catch (error) {
     if (
       error instanceof RefreshTokenReuseError ||
       (error instanceof Error && error.name === 'RefreshTokenReuseError')
     ) {
+      recordAuthFailure('refresh_reuse');
       return res.status(401).json({
         error: 'Refresh token reuse detected; session family invalidated',
         code: 'REFRESH_TOKEN_REUSE'
       });
     }
+    recordAuthFailure('expired_token');
     return res.status(401).json({ error: 'Invalid or expired refresh token' });
   }
 };

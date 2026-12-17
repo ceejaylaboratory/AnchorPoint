@@ -39,7 +39,21 @@ if (!process.env.SHADOW_DATABASE_URL) {
 
 const PRISMA_BINARY = 'npx prisma';
 const SCHEMA_PATH = path.join(__dirname, '../prisma/schema.prisma');
+const MIGRATIONS_DIR = path.join(__dirname, '../prisma/migrations');
 const SHADOW_DB_URL = process.env.SHADOW_DATABASE_URL;
+
+// Marker file that must accompany a migration containing destructive DDL.
+// Create it (e.g. `touch prisma/migrations/<name>/APPROVED_DESTRUCTIVE`) only
+// after the change has been reviewed and a data backup/backfill plan exists.
+const DESTRUCTIVE_APPROVAL_MARKER = 'APPROVED_DESTRUCTIVE';
+
+// Patterns that indicate destructive DDL in a migration SQL file.
+const DESTRUCTIVE_DDL_PATTERNS = [
+    { name: 'DROP TABLE', regex: /\bDROP\s+TABLE\b/i },
+    { name: 'DROP COLUMN', regex: /\bDROP\s+COLUMN\b/i },
+    { name: 'ALTER TABLE ... DROP', regex: /\bALTER\s+TABLE\b[\s\S]*?\bDROP\b/i },
+    { name: 'TRUNCATE', regex: /\bTRUNCATE\b/i },
+];
 
 function run(command, options = {}) {
     try {
@@ -48,6 +62,104 @@ function run(command, options = {}) {
         console.error(`Error executing command: ${command}`);
         process.exit(1);
     }
+}
+
+/**
+ * Strip SQL comments so destructive keywords inside comments are ignored.
+ */
+function stripSqlComments(sql) {
+    return sql
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/--[^\n]*/g, ' ');
+}
+
+/**
+ * Validate the structural integrity of the migrations folder:
+ *  - every migration directory must contain a migration.sql
+ *  - every migration directory must contain a rollback.sql
+ *  - migration directory timestamps must be strictly increasing (sequential)
+ *  - destructive DDL requires an explicit approval marker
+ */
+function checkMigrationFiles() {
+    console.log('--- Checking migration files (rollback, ordering, destructive DDL) ---');
+
+    if (!fs.existsSync(MIGRATIONS_DIR)) {
+        console.log('⚠️  No migrations directory found, skipping migration file checks.');
+        return;
+    }
+
+    const entries = fs.readdirSync(MIGRATIONS_DIR, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+
+    if (entries.length === 0) {
+        console.log('⚠️  No migrations found, skipping migration file checks.');
+        return;
+    }
+
+    const failures = [];
+    let previousTimestamp = null;
+
+    for (const name of entries) {
+        const migrationDir = path.join(MIGRATIONS_DIR, name);
+        const migrationSqlPath = path.join(migrationDir, 'migration.sql');
+        const rollbackSqlPath = path.join(migrationDir, 'rollback.sql');
+
+        // 1. migration.sql must exist
+        if (!fs.existsSync(migrationSqlPath)) {
+            failures.push(`Migration "${name}" is missing migration.sql.`);
+        }
+
+        // 2. rollback.sql must exist
+        if (!fs.existsSync(rollbackSqlPath)) {
+            failures.push(`Migration "${name}" is missing rollback.sql (required for safe rollback).`);
+        }
+
+        // 3. Timestamp ordering: Prisma migration folders are prefixed with a
+        //    14-digit timestamp (YYYYMMDDHHMMSS). They must be strictly increasing.
+        const timestampMatch = name.match(/^(\d{14})_/);
+        if (!timestampMatch) {
+            failures.push(`Migration "${name}" does not start with a 14-digit timestamp prefix.`);
+        } else {
+            const timestamp = timestampMatch[1];
+            if (previousTimestamp !== null && timestamp <= previousTimestamp) {
+                failures.push(
+                    `Migration "${name}" has a non-sequential timestamp (${timestamp} <= ${previousTimestamp}).`
+                );
+            }
+            previousTimestamp = timestamp;
+        }
+
+        // 4. Destructive DDL detection
+        if (fs.existsSync(migrationSqlPath)) {
+            const rawSql = fs.readFileSync(migrationSqlPath, 'utf8');
+            const sql = stripSqlComments(rawSql);
+            const matched = DESTRUCTIVE_DDL_PATTERNS.filter((p) => p.regex.test(sql)).map((p) => p.name);
+
+            if (matched.length > 0) {
+                const approvalPath = path.join(migrationDir, DESTRUCTIVE_APPROVAL_MARKER);
+                if (!fs.existsSync(approvalPath)) {
+                    failures.push(
+                        `Migration "${name}" contains destructive DDL (${matched.join(', ')}) ` +
+                        `without an explicit approval marker (${DESTRUCTIVE_APPROVAL_MARKER}).`
+                    );
+                } else {
+                    console.log(`⚠️  Migration "${name}" contains approved destructive DDL (${matched.join(', ')}).`);
+                }
+            }
+        }
+    }
+
+    if (failures.length > 0) {
+        console.error('❌ Migration file checks failed:');
+        for (const failure of failures) {
+            console.error(`   - ${failure}`);
+        }
+        process.exit(1);
+    }
+
+    console.log('✅ Migration files passed rollback, ordering, and destructive DDL checks.');
 }
 
 function checkDestructiveChanges() {
@@ -164,6 +276,7 @@ async function main() {
 
     try {
         generateClient();
+        checkMigrationFiles();
         checkDrift();
         checkDestructiveChanges();
         simulateMigration();

@@ -157,6 +157,11 @@ jobs:
       - name: Run Migration Integrity Checker
         run: node scripts/check-migrations.js
 
+      # Migration safety gate: fails the PR on missing rollback files,
+      # unapproved destructive DDL, or non-sequential migration timestamps.
+      - name: Check migration safety
+        run: node scripts/check-migration-safety.js
+
       # Emit migration status as an artefact so reviewers can see which
       # migrations are applied without re-running CI.
       - name: Report migration status
