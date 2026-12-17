@@ -1,4 +1,4 @@
-import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'crypto';
+import { randomUUID, randomBytes, createCipheriv, createDecipheriv, createHmac, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { generateStorageKey } from '../utils/storage-key';
@@ -16,6 +16,97 @@ export interface UploadRecord {
   expiresAt: Date;
   status: UploadStatus;
 }
+
+/** Raised when a client supplies a raw storage path/key instead of an upload id. */
+export class InvalidStorageKeyError extends Error {
+  readonly code = 'invalid_storage_key' as const;
+
+  constructor(message = 'Raw storage paths are not accepted from clients') {
+    super(message);
+    this.name = 'InvalidStorageKeyError';
+  }
+}
+
+/** Raised when the caller is not allowed to access the requested object. */
+export class UploadAccessDeniedError extends Error {
+  readonly code = 'upload_access_denied' as const;
+
+  constructor(message = 'Not authorized to access this upload') {
+    super(message);
+    this.name = 'UploadAccessDeniedError';
+  }
+}
+
+/** Raised when a signed URL is expired, malformed, or scoped to another object. */
+export class SignedUrlError extends Error {
+  readonly code = 'signed_url_invalid' as const;
+
+  constructor(message = 'Signed URL is invalid or expired') {
+    super(message);
+    this.name = 'SignedUrlError';
+  }
+}
+
+export interface UploadAccessContext {
+  account: string;
+  role?: string;
+}
+
+export interface SignedDownloadUrl {
+  url: string;
+  expiresAt: Date;
+  storageKey: string;
+}
+
+/** Roles permitted to download any account's KYC documents. */
+const PRIVILEGED_ROLES = new Set(['admin', 'compliance', 'reviewer']);
+
+/** Maximum lifetime of a signed download URL. */
+export const SIGNED_URL_TTL_MS = 5 * 60 * 1000;
+
+/** Rejects client-supplied raw storage paths/keys. Only server-generated upload ids are accepted. */
+export function assertUploadId(uploadId: unknown): string {
+  if (typeof uploadId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uploadId)) {
+    throw new InvalidStorageKeyError();
+  }
+  return uploadId;
+}
+
+/** Rejects any client-supplied value that looks like a storage path or key. */
+export function assertNoRawStoragePath(value: unknown): void {
+  if (value === undefined || value === null) return;
+  if (typeof value !== 'string') {
+    throw new InvalidStorageKeyError();
+  }
+  if (
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.includes('..') ||
+    value.startsWith('.') ||
+    path.isAbsolute(value)
+  ) {
+    throw new InvalidStorageKeyError();
+  }
+}
+
+/** True when the caller may access the record (owner or privileged role). */
+export function canAccessUpload(record: UploadRecord, ctx: UploadAccessContext): boolean {
+  if (!ctx || typeof ctx.account !== 'string' || ctx.account.length === 0) return false;
+  if (record.account === ctx.account) return true;
+  return typeof ctx.role === 'string' && PRIVILEGED_ROLES.has(ctx.role.toLowerCase());
+}
+
+interface SignedUrlPayload {
+  uploadId: string;
+  storageKey: string;
+  exp: number;
+}
+
+function signPayload(payload: string): string {
+  const secret = process.env.UPLOAD_SIGNING_SECRET || 'dev-upload-signing-secret';
+  return createHmac('sha256', secret).update(payload).digest('base64url');
+}
+=======
 
 /**
  * Raised when the object storage provider (e.g. S3) rejects or fails an
@@ -93,6 +184,7 @@ const records = new Map<string, UploadRecord>();
 
 export const uploadStore = {
   create(account: string, fieldName: string, contentType: string, expiresAt: Date): UploadRecord {
+    assertNoRawStoragePath(fieldName);
     const uploadId = randomUUID();
     const storageKey = generateStorageKey(account, fieldName, uploadId);
     const record: UploadRecord = { uploadId, account, fieldName, storageKey, contentType, expiresAt, status: 'PENDING' };
@@ -110,6 +202,7 @@ export const uploadStore = {
   },
 
   setStorageKey(uploadId: string, storageKey: string): void {
+    assertNoRawStoragePath(storageKey);
     const r = records.get(uploadId);
     if (r) r.storageKey = storageKey;
   },
@@ -120,6 +213,73 @@ export const uploadStore = {
   },
 
   /**
+   * Issues a short-lived, object-scoped signed download URL after verifying
+   * ownership/role. Never accepts a raw storage path from the client.
+   */
+  createSignedDownloadUrl(
+    uploadId: string,
+    ctx: UploadAccessContext,
+    ttlMs: number = SIGNED_URL_TTL_MS
+  ): SignedDownloadUrl {
+    const id = assertUploadId(uploadId);
+    const record = records.get(id);
+    if (!record) {
+      throw new UploadAccessDeniedError('Upload not found or not accessible');
+    }
+    if (!canAccessUpload(record, ctx)) {
+      throw new UploadAccessDeniedError();
+    }
+    if (record.status !== 'COMPLETED') {
+      throw new UploadAccessDeniedError('Upload is not available for download');
+    }
+    const effectiveTtl = Math.max(1000, Math.min(ttlMs, SIGNED_URL_TTL_MS));
+    const expiresAt = new Date(Date.now() + effectiveTtl);
+    const payload: SignedUrlPayload = {
+      uploadId: record.uploadId,
+      storageKey: record.storageKey,
+      exp: expiresAt.getTime(),
+    };
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const signature = signPayload(encoded);
+    const url = `/api/uploads/${encodeURIComponent(record.uploadId)}/download?token=${encoded}.${signature}`;
+    return { url, expiresAt, storageKey: record.storageKey };
+  },
+
+  /**
+   * Verifies a signed download token and returns the record it is scoped to.
+   * Rejects expired tokens, tampered signatures, and tokens for other objects.
+   */
+  verifySignedDownloadToken(token: string, expectedUploadId?: string): UploadRecord {
+    if (typeof token !== 'string' || !token.includes('.')) {
+      throw new SignedUrlError();
+    }
+    const [encoded, signature] = token.split('.');
+    if (!encoded || !signature) {
+      throw new SignedUrlError();
+    }
+    const expectedSig = signPayload(encoded);
+    const a = Buffer.from(signature);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new SignedUrlError();
+    }
+    let payload: SignedUrlPayload;
+    try {
+      payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedUrlPayload;
+    } catch {
+      throw new SignedUrlError();
+    }
+    if (!payload || typeof payload.exp !== 'number' || payload.exp <= Date.now()) {
+      throw new SignedUrlError('Signed URL has expired');
+    }
+    if (expectedUploadId !== undefined && payload.uploadId !== expectedUploadId) {
+      throw new SignedUrlError('Signed URL is scoped to a different object');
+    }
+    const record = records.get(payload.uploadId);
+    if (!record || record.storageKey !== payload.storageKey) {
+      throw new SignedUrlError();
+    }
+    return record;
    * Cancel a pending upload. Completed uploads cannot be cancelled; returns
    * false when the record is missing or no longer pending.
    */

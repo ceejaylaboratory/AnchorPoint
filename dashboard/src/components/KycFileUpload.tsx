@@ -12,6 +12,91 @@ import {
   ArrowRight,
   RotateCcw
 } from 'lucide-react';
+
+export const DEFAULT_MAX_SIZE_BYTES = 5 * 1024 * 1024; // 5MB
+export const DEFAULT_ACCEPTED_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'application/pdf'
+];
+export const ACCEPTED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.pdf'];
+
+/**
+ * Signed URL lifetime for KYC document downloads (short-lived, object-scoped).
+ */
+export const SIGNED_URL_TTL_SECONDS = 300;
+
+/**
+ * Sanitizes a client-supplied file name into a safe display-only label.
+ * NOTE: This is never used to build a storage key. Storage keys are always
+ * generated server-side; clients must never supply raw storage paths.
+ */
+export function sanitizeDisplayFileName(name: string): string {
+  const base = (name || '').split(/[\\/]/).pop() || 'document';
+  return base.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128);
+}
+
+/**
+ * Validates that a signed download URL is object-scoped and short-lived.
+ * Rejects raw storage paths and URLs without expiry/signature parameters.
+ */
+export function isSafeSignedUrl(url: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  // Reject raw storage paths (no scheme) and traversal attempts
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (url.includes('..') || url.includes('\\')) return false;
+  try {
+    const parsed = new URL(url);
+    const hasSignature =
+      parsed.searchParams.has('X-Amz-Signature') ||
+      parsed.searchParams.has('sig') ||
+      parsed.searchParams.has('signature') ||
+      parsed.searchParams.has('token');
+    const hasExpiry =
+      parsed.searchParams.has('X-Amz-Expires') ||
+      parsed.searchParams.has('expires') ||
+      parsed.searchParams.has('exp');
+    return hasSignature && hasExpiry;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates file size and format against allowed KYC document specifications.
+ */
+export function validateKycFile(
+  file: File,
+  maxSizeBytes: number = DEFAULT_MAX_SIZE_BYTES,
+  acceptedTypes: string[] = DEFAULT_ACCEPTED_TYPES
+): { isValid: boolean; error?: string } {
+  if (!file) {
+    return { isValid: false, error: 'No file provided' };
+  }
+
+  // Check file type or extension
+  const fileName = file.name.toLowerCase();
+  const hasValidExtension = ACCEPTED_EXTENSIONS.some(ext => fileName.endsWith(ext));
+  const hasValidMime = acceptedTypes.includes(file.type);
+
+  if (!hasValidMime && !hasValidExtension) {
+    return {
+      isValid: false,
+      error: 'Invalid file format. Only JPEG, PNG, and PDF documents are supported.'
+    };
+  }
+
+  // Check file size
+  if (file.size > maxSizeBytes) {
+    const maxMb = (maxSizeBytes / (1024 * 1024)).toFixed(0);
+    return {
+      isValid: false,
+      error: `File size exceeds the ${maxMb}MB limit. (Current: ${(file.size / (1024 * 1024)).toFixed(2)}MB)`
+    };
+  }
+
+  return { isValid: true };
+}
 import {
   DEFAULT_MAX_SIZE_BYTES,
   DEFAULT_ACCEPTED_TYPES,
@@ -40,7 +125,14 @@ export interface KycFileUploadProps {
   onFileSelect?: (file: File) => void;
   onUploadComplete?: (file: File, uploadId: string) => void;
   onUploadError?: (error: string) => void;
+  /**
+   * Optional server-side upload handler. The server is responsible for
+   * generating the storage key and returning a short-lived signed URL.
+   * Clients must never provide raw storage paths.
+   */
+  uploadHandler?: (file: File) => Promise<{ uploadId: string; signedUrl?: string }>;
 }
+=======
 
 const defaultUploadFile = (
   file: File,
@@ -83,13 +175,18 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
   uploadFile = defaultUploadFile,
   onFileSelect,
   onUploadComplete,
-  onUploadError
+  onUploadError,
+  uploadHandler
 }) => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [isUploaded, setIsUploaded] = useState<boolean>(false);
+  const [signedUrl, setSignedUrl] = useState<string | null>(null);
+  const [signedUrlExpiresAt, setSignedUrlExpiresAt] = useState<number | null>(null);
   const [uploadStatus, setUploadStatus] = useState<UploadStatus>('idle');
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -109,6 +206,21 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
     };
   }, [previewUrl]);
 
+  // Expire signed URL client-side once its TTL elapses
+  useEffect(() => {
+    if (!signedUrlExpiresAt) return;
+    const remaining = signedUrlExpiresAt - Date.now();
+    if (remaining <= 0) {
+      setSignedUrl(null);
+      setSignedUrlExpiresAt(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSignedUrl(null);
+      setSignedUrlExpiresAt(null);
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [signedUrlExpiresAt]);
   // Abort any in-flight upload on unmount
   useEffect(() => {
     return () => {
@@ -182,6 +294,53 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
     }
   }, [maxSizeBytes, acceptedTypes, autoUpload, onFileSelect, onUploadError, startUpload]);
 
+  const startUpload = (file: File) => {
+    setIsUploading(true);
+    setUploadProgress(10);
+    setSignedUrl(null);
+    setSignedUrlExpiresAt(null);
+
+    const finish = (uploadId: string, url?: string) => {
+      setUploadProgress(100);
+      setIsUploading(false);
+      setIsUploaded(true);
+      if (url && isSafeSignedUrl(url)) {
+        setSignedUrl(url);
+        setSignedUrlExpiresAt(Date.now() + SIGNED_URL_TTL_SECONDS * 1000);
+      }
+      if (onUploadComplete) {
+        onUploadComplete(file, uploadId);
+      }
+    };
+
+    if (uploadHandler) {
+      uploadHandler(file)
+        .then(({ uploadId, signedUrl: url }) => {
+          finish(uploadId, url);
+        })
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : 'Upload failed';
+          setIsUploading(false);
+          setUploadProgress(0);
+          setValidationError(message);
+          if (onUploadError) onUploadError(message);
+        });
+      return;
+    }
+
+    let progress = 10;
+    const interval = setInterval(() => {
+      progress += Math.floor(Math.random() * 20) + 15;
+      if (progress >= 100) {
+        progress = 100;
+        clearInterval(interval);
+        // Upload id is server-issued in production; never derived from file path.
+        const uploadId = `KYC-DOC-${Math.random().toString(36).substring(2, 9).toUpperCase()}`;
+        finish(uploadId);
+      } else {
+        setUploadProgress(progress);
+      }
+    }, 150);
   const handleRetry = () => {
     if (selectedFile) {
       startUpload(selectedFile);
@@ -242,6 +401,8 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
     setUploadStatus('idle');
     setUploadError(null);
     setValidationError(null);
+    setSignedUrl(null);
+    setSignedUrlExpiresAt(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -342,7 +503,7 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
 
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-slate-200 truncate max-w-xs md:max-w-md" data-testid="kyc-filename">
-                  {selectedFile.name}
+                  {sanitizeDisplayFileName(selectedFile.name)}
                 </p>
                 <div className="flex items-center gap-2 text-xs text-slate-400 font-mono">
                   <span>{(selectedFile.size / 1024).toFixed(1)} KB</span>
@@ -379,12 +540,25 @@ export const KycFileUpload: React.FC<KycFileUploadProps> = ({
               <span className="text-emerald-400 font-medium flex items-center gap-1.5">
                 <CheckCircle2 size={16} /> Document successfully validated and attached to SEP-12 session.
               </span>
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                className="text-slate-400 hover:text-white underline text-[11px]"
-              >
-                Replace
-              </button>
+              <div className="flex items-center gap-3">
+                {signedUrl && (
+                  <a
+                    href={signedUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="kyc-signed-download-link"
+                    className="text-primary hover:text-white underline text-[11px] flex items-center gap-1"
+                  >
+                    <FileCheck size={12} /> Secure download
+                  </a>
+                )}
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="text-slate-400 hover:text-white underline text-[11px]"
+                >
+                  Replace
+                </button>
+              </div>
             </div>
           )}
 

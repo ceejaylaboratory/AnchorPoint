@@ -9,15 +9,18 @@
 #   4. Runs Scout static analysis (cargo scout-audit)
 #   5. Audits built .wasm files (optional soroban-analyzer + header checks)
 #   6. Flags suspicious Rust source patterns
+#   7. Scans the repository for committed secrets (Stellar secret seeds,
+#      PEM private keys, common API key formats)
 #
 # Usage:
-#   ./scripts/security-audit.sh [--skip-build] [--warn-only] [--skip-npm] [--skip-cargo]
+#   ./scripts/security-audit.sh [--skip-build] [--warn-only] [--skip-npm] [--skip-cargo] [--skip-secrets]
 #
 # Environment:
 #   SECURITY_AUDIT_SKIP_BUILD=1   Skip wasm build step
 #   SECURITY_AUDIT_WARN_ONLY=1    Never fail on warnings (scout failures still fail)
 #   SECURITY_AUDIT_SKIP_NPM=1     Skip npm audit checks
 #   SECURITY_AUDIT_SKIP_CARGO=1   Skip cargo audit checks
+#   SECURITY_AUDIT_SKIP_SECRETS=1 Skip secret scanning
 # =============================================================================
 
 set -euo pipefail
@@ -29,6 +32,7 @@ SKIP_BUILD=0
 WARN_ONLY=0
 SKIP_NPM=0
 SKIP_CARGO=0
+SKIP_SECRETS=0
 ISSUES=0
 
 if [[ "${1:-}" == "--skip-build" ]]; then
@@ -55,6 +59,14 @@ fi
 if [[ "${SECURITY_AUDIT_SKIP_CARGO:-}" == "1" ]]; then
   SKIP_CARGO=1
 fi
+if [[ "${SECURITY_AUDIT_SKIP_SECRETS:-}" == "1" ]]; then
+  SKIP_SECRETS=1
+fi
+for arg in "$@"; do
+  if [[ "$arg" == "--skip-secrets" ]]; then
+    SKIP_SECRETS=1
+  fi
+done
 
 log() { printf '[security-audit] %s\n' "$*"; }
 warn() { printf '[security-audit][WARN] %s\n' "$*" >&2; }
@@ -183,6 +195,62 @@ scan_source_patterns() {
   done
 }
 
+scan_secrets() {
+  local search_root="$1"
+
+  log "Scanning for committed secrets (Stellar seeds, private keys, API keys)..."
+
+  # Paths that are allowed to contain secret-looking strings (docs, examples,
+  # test fixtures, and this scanner itself).
+  local exclude_args=(
+    --exclude-dir=.git
+    --exclude-dir=node_modules
+    --exclude-dir=target
+    --exclude-dir=dist
+    --exclude-dir=build
+    --exclude-dir=coverage
+    --exclude='*.md'
+    --exclude='*.lock'
+    --exclude='security-audit.sh'
+  )
+
+  local patterns=(
+    # Stellar secret seeds: 'S' followed by 55 base32 characters (56 total).
+    'S[A-Z2-7]{55}'
+    # PEM-encoded private keys.
+    '-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----'
+    # AWS access key IDs.
+    'AKIA[0-9A-Z]{16}'
+    # GitHub personal access tokens.
+    'gh[pousr]_[A-Za-z0-9]{36,}'
+    # Slack tokens.
+    'xox[baprs]-[A-Za-z0-9-]{10,}'
+    # Generic high-entropy secret assignments in env/config files.
+    '(SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN)[[:space:]]*=[[:space:]]*["'"'"']?[A-Za-z0-9/+_-]{16,}'
+  )
+
+  local pattern
+  local matches
+  local found=0
+
+  for pattern in "${patterns[@]}"; do
+    matches="$(grep -RInE "${exclude_args[@]}" -- "$pattern" "$search_root" 2>/dev/null || true)"
+    if [[ -n "$matches" ]]; then
+      found=1
+      while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        record_issue "Potential secret detected (pattern: ${pattern}): ${line}"
+      done <<< "$matches"
+    fi
+  done
+
+  if [[ "$found" -eq 0 ]]; then
+    log "No committed secrets detected."
+  fi
+
+  return 0
+}
+
 run_npm_audit() {
   local dirs=("$@")
 
@@ -275,6 +343,12 @@ main() {
 
   scan_wasm_artifacts "$ROOT_DIR" || true
   scan_source_patterns "$ROOT_DIR/src" "$ROOT_DIR/contracts"
+
+  if [[ "$SKIP_SECRETS" -eq 0 ]]; then
+    scan_secrets "$ROOT_DIR"
+  else
+    log "Skipping secret scan (--skip-secrets)."
+  fi
 
   if [[ "$ISSUES" -gt 0 ]]; then
     printf '[security-audit][ERROR] Security audit finished with %s issue(s).\n' "$ISSUES" >&2

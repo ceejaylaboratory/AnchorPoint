@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
+import { Upload, AlertCircle, CheckCircle2, FileText, ExternalLink } from 'lucide-react';
 import { Upload, AlertCircle, CheckCircle2, FileText, RotateCcw, X } from 'lucide-react';
 import clsx from 'clsx';
 import type { FieldRequirement } from '../types';
 import { UploadProgressBar } from './UploadProgressBar';
 import { uploadDocument } from '../lib/kyc/uploadDocument';
+import { requestSignedDownloadUrl } from '../lib/kyc/signedUrl';
 import {
   ACCEPTED_KYC_MIME_TYPES,
   MAX_FILE_SIZE_BYTES,
@@ -16,9 +18,15 @@ type FileUploadState = {
   progress: number;
   status: 'idle' | 'uploading' | 'complete' | 'error';
   error?: string;
+  /** Server-issued opaque identifier. Never a storage path or object key. */
   uploadId?: string;
   fileName?: string;
   previewUrl?: string;
+  /** Short-lived, object-scoped signed URL issued by the server on demand. */
+  signedUrl?: string;
+  signedUrlExpiresAt?: number;
+  signedUrlLoading?: boolean;
+  signedUrlError?: string;
 };
 
 type KycDocumentUploadProps = {
@@ -68,6 +76,49 @@ export const KycDocumentUpload = ({
       [key]: { ...(prev[key] ?? { progress: 0, status: 'idle' }), ...patch },
     }));
   }, []);
+
+  const handleRequestSignedUrl = useCallback(
+    async (field: FieldRequirement) => {
+      const state = uploadStates[field.key];
+      const uploadId = state?.uploadId;
+      if (!uploadId) {
+        return;
+      }
+
+      updateFieldState(field.key, {
+        signedUrlLoading: true,
+        signedUrlError: undefined,
+      });
+
+      try {
+        // Only the server-issued upload ID is sent; the server resolves the
+        // storage key and enforces ownership/role before signing.
+        const { url, expiresAt } = await requestSignedDownloadUrl({
+          apiBaseUrl,
+          account,
+          uploadId,
+        });
+
+        updateFieldState(field.key, {
+          signedUrl: url,
+          signedUrlExpiresAt: expiresAt,
+          signedUrlLoading: false,
+          signedUrlError: undefined,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unable to open document';
+        updateFieldState(field.key, {
+          signedUrl: undefined,
+          signedUrlExpiresAt: undefined,
+          signedUrlLoading: false,
+          signedUrlError: /403|unauthori[sz]ed|forbidden/i.test(message)
+            ? 'You are not authorized to access this document.'
+            : message,
+        });
+      }
+    },
+    [account, apiBaseUrl, updateFieldState, uploadStates],
+  );
 
   const assignPreview = useCallback((key: string, file: File): string | undefined => {
     if (!file.type.startsWith('image/')) {
@@ -122,6 +173,9 @@ export const KycDocumentUpload = ({
           status: 'complete',
           progress: 100,
           uploadId: result.uploadId,
+          signedUrl: undefined,
+          signedUrlExpiresAt: undefined,
+          signedUrlError: undefined,
         });
       } catch (error) {
         if (controller.signal.aborted) {
@@ -389,6 +443,40 @@ export const KycDocumentUpload = ({
               <p className="mt-2 text-xs text-rose-400" role="alert">
                 {state.error}
               </p>
+            )}
+
+            {state.status === 'complete' && state.uploadId && (
+              <div className="mt-3 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => handleRequestSignedUrl(field)}
+                  disabled={state.signedUrlLoading}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ExternalLink size={14} aria-hidden="true" />
+                  {state.signedUrlLoading ? 'Preparing secure link...' : 'Open secure link'}
+                </button>
+                {state.signedUrl && (
+                  <p className="text-xs text-slate-500">
+                    <a
+                      href={state.signedUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-primary hover:underline"
+                    >
+                      Download document
+                    </a>
+                    {state.signedUrlExpiresAt && (
+                      <span className="ml-2">
+                        (expires {new Date(state.signedUrlExpiresAt).toLocaleTimeString()})
+                      </span>
+                    )}
+                  </p>
+                )}
+                {state.signedUrlError && (
+                  <p className="text-xs text-rose-400">{state.signedUrlError}</p>
+                )}
+              </div>
             )}
           </div>
         );

@@ -17,12 +17,15 @@ groups:
           severity: critical
           service: anchorpoint-backend
           team: platform
+          slo: availability
         annotations:
           summary: AnchorPoint API 5xx error rate exceeds 5%
           description: >-
             The API has returned 5xx responses for more than 5% of total HTTP
             traffic over the last 5 minutes (current: {{ $value | humanizePercentage }}).
             Check for upstream failures, database issues, or a recent deploy.
+          slo: availability
+          runbook_url: https://github.com/anchorpoint/anchorpoint/blob/main/docs/runbooks/incident-response.md
 
   - name: anchorpoint-database
     interval: 30s
@@ -38,6 +41,7 @@ groups:
           severity: warning
           service: anchorpoint-backend
           team: platform
+          slo: latency
         annotations:
           summary: AnchorPoint database connection pool near exhaustion
           description: >-
@@ -45,6 +49,8 @@ groups:
             of the pool limit ({{ $labels.pool }}). Pool exhaustion will
             surface as 5xx errors and slow queries; check for leaked
             connections or increased load.
+          slo: latency
+          runbook_url: https://github.com/anchorpoint/anchorpoint/blob/main/docs/runbooks/incident-response.md
 
   - name: anchorpoint-webhook-dlq
     interval: 30s
@@ -58,9 +64,12 @@ groups:
           severity: warning
           service: anchorpoint-backend
           team: platform
+          slo: queue_lag
         annotations:
           summary: Webhook dead-letter queue depth exceeds threshold
           description: >-
             {{ $value }} webhook deliveries are sitting in the dead-letter queue.
             Inspect /api/admin/webhooks/dlq and redeliver with
             POST /api/admin/webhooks/retry-failed.
+          slo: queue_lag
+          runbook_url: https://github.com/anchorpoint/anchorpoint/blob/main/docs/runbooks/incident-response.md

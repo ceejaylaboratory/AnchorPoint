@@ -19,8 +19,12 @@ enum Tier {
 model User {
   id                        String                    @id @default(uuid())
   publicKey                 String                    @unique
+  // PII: encrypted at rest (envelope encryption, see src/services/encryption).
+  // Ciphertext is stored as a versioned envelope string: "v1:<keyId>:<base64>".
   email                     String?
+  emailKeyId                String? // KMS key ID / libsodium key version used to encrypt `email`
   phone                     String?
+  phoneKeyId                String? // KMS key ID / libsodium key version used to encrypt `phone`
   createdAt                 DateTime                  @default(now())
   updatedAt                 DateTime                  @updatedAt
   transactions              Transaction[]
@@ -44,8 +48,12 @@ model AdminUser {
   passwordHash        String
   role                AdminRole                 @default(READ_ONLY)
   mfaEnabled          Boolean                   @default(false)
+  // PII/secret: encrypted at rest (envelope encryption).
   mfaSecret           String?
+  mfaSecretKeyId      String? // KMS key ID / key version used to encrypt `mfaSecret`
+  // PII/secret: encrypted at rest (envelope encryption).
   mfaBackupCodes      String?
+  mfaBackupCodesKeyId String? // KMS key ID / key version used to encrypt `mfaBackupCodes`
   createdAt           DateTime                  @default(now())
   updatedAt           DateTime                  @updatedAt
   passwordResetTokens AdminPasswordResetToken[]
@@ -153,8 +161,14 @@ model Transaction {
   feeType             String?
 
   // SEP-31 specific fields
+  // PII: encrypted at rest (envelope encryption). Contains sender name, address,
+  // date of birth, bank details, etc. Stored as a versioned envelope string.
   senderInfo          Json?
+  senderInfoKeyId     String? // KMS key ID / key version used to encrypt `senderInfo`
+  // PII: encrypted at rest (envelope encryption). Contains receiver name, address,
+  // bank details, etc. Stored as a versioned envelope string.
   receiverInfo        Json?
+  receiverInfoKeyId   String? // KMS key ID / key version used to encrypt `receiverInfo`
   callbackUrl         String?
   sep31Status         String?
   requiredInfoMessage String?
@@ -196,6 +210,8 @@ model FeeReport {
   @@index([endDate])
 }
 
+
+
 model NotificationPreference {
   id           String  @id @default(uuid())
   userId       String  @unique
@@ -226,7 +242,9 @@ model Notification {
   transaction   Transaction?       @relation(fields: [transactionId], references: [id])
   type          NotificationType
   status        NotificationStatus @default(PENDING)
+  // PII: may contain recipient contact details / transaction context; encrypted at rest.
   message       String
+  messageKeyId  String? // KMS key ID / key version used to encrypt `message`
   createdAt     DateTime           @default(now())
 
   @@index([userId])
@@ -246,12 +264,21 @@ model KycCustomer {
   user        User      @relation(fields: [userId], references: [id])
   provider    String?
   providerRef String?
+  // PII: encrypted at rest (envelope encryption, see src/services/encryption).
   firstName   String?
+  firstNameKeyId String? // KMS key ID / key version used to encrypt `firstName`
+  // PII: encrypted at rest (envelope encryption).
   lastName    String?
+  lastNameKeyId  String? // KMS key ID / key version used to encrypt `lastName`
+  // PII: encrypted at rest (envelope encryption).
   email       String?
+  emailKeyId  String? // KMS key ID / key version used to encrypt `email`
   status      KYCStatus @default(PENDING)
   expiresAt   DateTime?
+  // PII: encrypted at rest (envelope encryption). May contain DOB, address,
+  // document numbers, etc. Stored as a versioned envelope string.
   extraFields Json?
+  extraFieldsKeyId String? // KMS key ID / key version used to encrypt `extraFields`
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
@@ -262,471 +289,34 @@ model KycCustomer {
   @@index([deletedAt])
 }
 
-model Quote {
-  id            String      @id @default(uuid())
-  sellAsset     String
-  sellAmount    String
-  buyAsset      String
-  buyAmount     String
-  price         String
-  status        QuoteStatus @default(PENDING)
-  expiresAt     DateTime?
-  createdAt     DateTime    @default(now())
-  updatedAt     DateTime    @updatedAt
+// Metadata for KYC identity documents stored in object storage.
+// Document bytes are encrypted with a per-document data key wrapped by the
+// KMS-managed master key (envelope encryption); only the wrapped key and
+// non-sensitive metadata are persisted here.
+model KycDocument {
+  id             String    @id @default(uuid())
+  kycCustomerId  String
+  kycCustomer    KycCustomer @relation(fields: [kycCustomerId], references: [id], onDelete: Cascade)
+  documentType   String    // PASSPORT | NATIONAL_ID | DRIVERS_LICENSE | PROOF_OF_ADDRESS | OTHER
+  storageKey     String    @unique // Object storage key of the encrypted document
+  contentType    String
+  sizeBytes      Int?
+  checksumSha256 String?   // SHA-256 of the plaintext document for integrity checks
+  // Envelope encryption metadata
+  keyId          String    // KMS key ID / key version used to wrap the data key
+  wrappedDataKey String    // Base64-encoded data key wrapped by the KMS master key
+  encryptionAlg  String    @default("aes-256-gcm") // Algorithm used for the document payload
+  status         String    @default("PENDING") // PENDING | VERIFIED | REJECTED
+  uploadedAt     DateTime?
+  verifiedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
 
-  @@index([sellAsset])
-  @@index([buyAsset])
-  @@index([status, expiresAt])
-}
-
-enum QuoteStatus {
-  PENDING
-  EXECUTED
-  EXPIRED
-}
-
-model SystemConfig {
-  id        String   @id @default(uuid())
-  version   Int      @unique
-  settings  String
-  isActive  Boolean  @default(false)
-  createdAt DateTime @default(now())
-
-  @@index([isActive])
-  @@index([createdAt])
-}
-
-// Immutable audit trail for privileged system configuration changes.
-// Every create/update/rollback of the dynamic SystemConfig produces one row
-// capturing who made the change, from where, and what changed.
-model AdminConfigAuditLog {
-  id              String   @id @default(uuid())
-  action          String // CONFIG_UPDATE | CONFIG_UI_UPDATE | CONFIG_ROLLBACK
-  actorId         String? // Admin user id, when known
-  actorEmail      String? // Admin email / api-key label, when known
-  actorIp         String?
-  userAgent       String?
-  ipAddress       String? // Client IP address of the request
-  result          String   @default("success") // success | failure
-  configVersion   Int? // Resulting config version after the change
-  previousVersion Int? // Config version prior to the change
-  changedKeys     String? // JSON array of changed top-level config keys
-  diff            String? // JSON object: { key: { before, after } }
-  metadata        String? // JSON object with any extra context
-  createdAt       DateTime @default(now())
-
-  @@index([action])
-  @@index([actorId])
-  @@index([configVersion])
-  @@index([createdAt])
-}
-
-enum JobStatus {
-  PENDING
-  ACTIVE
-  COMPLETED
-  FAILED
-  RETRYING
-}
-
-enum JobPriority {
-  LOW
-  NORMAL
-  HIGH
-  URGENT
-}
-
-model ContractJob {
-  id              String      @id @default(uuid())
-  jobId           String      @unique
-  type            String
-  priority        JobPriority @default(NORMAL)
-  status          JobStatus   @default(PENDING)
-  contractId      String?
-  functionName    String?
-  parameters      Json?
-  result          Json?
-  error           String?
-  errorCategory   String?
-  errorSeverity   String?
-  errorCode       String?
-  userMessage     String?
-  suggestedAction String?
-  retryable       Boolean     @default(false)
-  attempts        Int         @default(0)
-  maxAttempts     Int         @default(3)
-  createdBy       String?
-  metadata        Json?
-  startedAt       DateTime?
-  completedAt     DateTime?
-  failedAt        DateTime?
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
-
-  @@index([jobId])
+  @@index([kycCustomerId])
+  @@index([documentType])
   @@index([status])
-  @@index([createdBy])
-  @@index([type])
-}
-
-model ContractEvent {
-  id              String   @id @default(uuid())
-  contractId      String
-  ledger          Int
-  ledgerClosedAt  DateTime
-  txHash          String
-  contractEventId String   @unique // The unique ID from Soroban RPC
-  topics          String   // JSON stringified topics
-  value           String   // JSON stringified value
-  type            String   // e.g., "contract"
-  createdAt       DateTime @default(now())
-
-  @@index([contractId])
-  @@index([txHash])
-  @@index([ledger])
-}
-
-enum MultisigStatus {
-  PENDING
-  PARTIALLY_SIGNED
-  READY
-  SUBMITTED
-  FAILED
-  EXPIRED
-}
-
-model MultisigTransaction {
-  id                String              @id @default(uuid())
-  envelopeXdr       String
-  hash              String              @unique
-  creatorPublicKey  String
-  requiredSigners   Json
-  threshold         Int
-  currentSignatures Int                 @default(0)
-  status            MultisigStatus      @default(PENDING)
-  memo              String?
-  expiresAt         DateTime?
-  submittedAt       DateTime?
-  stellarTxId       String?             @unique
-  metadata          Json?
-  createdAt         DateTime            @default(now())
-  updatedAt         DateTime            @updatedAt
-  signatures        MultisigSignature[]
-  notifications     MultisigNotification[]
-}
-
-model MultisigSignature {
-  id                    String              @id @default(uuid())
-  multisigTransactionId String
-  multisigTransaction   MultisigTransaction @relation(fields: [multisigTransactionId], references: [id], onDelete: Cascade)
-  signerPublicKey       String
-  signature             String
-  createdAt             DateTime            @default(now())
-
-  @@unique([multisigTransactionId, signerPublicKey])
-}
-
-model MultisigNotification {
-  id                    String              @id @default(uuid())
-  multisigTransactionId String
-  multisigTransaction   MultisigTransaction @relation(fields: [multisigTransactionId], references: [id], onDelete: Cascade)
-  recipientPublicKey    String
-  type                  String
-  message               String
-  readAt                DateTime?
-  sentAt                DateTime            @default(now())
-  createdAt             DateTime            @default(now())
-
-  @@index([recipientPublicKey, readAt])
-}
-
-model AssetValidationResult {
-  assetCode        String
-  issuerPublicKey  String
-  homeDomain       String?
-  complianceStatus String
-  messages         String
-  rawToml          String?
-  lastCrawledAt    DateTime
-
-  @@id([assetCode, issuerPublicKey])
-  @@unique([assetCode, issuerPublicKey], name: "assetCode_issuerPublicKey")
-}
-
-model CrawlJobRecord {
-  id                String    @id @default(uuid())
-  startedAt         DateTime
-  completedAt       DateTime?
-  totalAssets       Int
-  compliantCount    Int
-  nonCompliantCount Int
-  suspiciousCount   Int
-}
-
-model UploadRecord {
-  id          String   @id @default(uuid())
-  key         String   @unique
-  contentType String
-  status      String   @default("PENDING")
-  isTemporary Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-
-  @@index([status])
-  @@index([isTemporary, status, createdAt])
-}
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-generator client {
-  provider = "prisma-client-js"
-}
-
-enum Tier {
-  Free
-  Pro
-  Enterprise
-}
-
-model User {
-  id                        String                    @id @default(uuid())
-  publicKey                 String                    @unique
-  email                     String?
-  phone                     String?
-  createdAt                 DateTime                  @default(now())
-  updatedAt                 DateTime                  @updatedAt
-  transactions              Transaction[]
-  kycCustomer               KycCustomer?
-  apiKeys                   ApiKey[]
-  recurringPaymentSchedules RecurringPaymentSchedule[]
-  notificationPreference    NotificationPreference?
-
-  @@index([publicKey])
-}
-
-model AdminUser {
-  id                  String                    @id @default(uuid())
-  email               String                    @unique
-  passwordHash        String
-  role                AdminRole                 @default(READ_ONLY)
-  mfaEnabled          Boolean                   @default(false)
-  mfaSecret           String?
-  mfaBackupCodes      String?
-  createdAt           DateTime                  @default(now())
-  updatedAt           DateTime                  @updatedAt
-  passwordResetTokens AdminPasswordResetToken[]
-
-  @@index([email])
-}
-
-model AdminPasswordResetToken {
-  id          String    @id @default(uuid())
-  adminUserId String
-  adminUser   AdminUser @relation(fields: [adminUserId], references: [id], onDelete: Cascade)
-  tokenHash   String    @unique
-  expiresAt   DateTime
-  usedAt      DateTime?
-  createdAt   DateTime  @default(now())
-
-  @@index([adminUserId, usedAt])
-  @@index([expiresAt])
-}
-
-model ApiKey {
-  id        String   @id @default(uuid())
-  key       String   @unique
-  userId    String
-  user      User     @relation(fields: [userId], references: [id])
-  tier      Tier     @default(Free)
-  scopes    String[] @default([]) // Granular permission scopes: read:transactions, write:payments, etc.
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-
-  @@index([key])
-  @@index([userId])
-}
-
-enum RecurringPaymentScheduleStatus {
-  ACTIVE
-  PAUSED
-  CANCELLED
-}
-
-enum RecurringPaymentRunStatus {
-  PENDING
-  PROCESSING
-  SUCCEEDED
-  FAILED
-  INSUFFICIENT_FUNDS
-}
-
-model RecurringPaymentSchedule {
-  id          String                         @id @default(uuid())
-  userId      String
-  user        User                           @relation(fields: [userId], references: [id])
-  destination String
-  assetCode   String
-  amount      String
-  cron        String
-  status      RecurringPaymentScheduleStatus @default(ACTIVE)
-  nextRunAt   DateTime
-  lastRunAt   DateTime?
-  // Number of consecutive failed executions for the current occurrence.
-  // Reset to 0 after a successful run or after retries are exhausted.
-  retryCount  Int                            @default(0)
-  createdAt   DateTime                       @default(now())
-  updatedAt   DateTime                       @updatedAt
-  runs        RecurringPaymentRun[]
-
-  @@index([userId])
-  @@index([status, nextRunAt])
-}
-
-model RecurringPaymentRun {
-  id          String                    @id @default(uuid())
-  scheduleId  String
-  schedule    RecurringPaymentSchedule  @relation(fields: [scheduleId], references: [id])
-  status      RecurringPaymentRunStatus @default(PENDING)
-  attempt     Int                       @default(0)
-  stellarTxId String?                   @unique
-  error       String?
-  startedAt   DateTime?
-  finishedAt  DateTime?
-  createdAt   DateTime                  @default(now())
-  updatedAt   DateTime                  @updatedAt
-
-  @@index([scheduleId])
-  @@index([status])
-}
-
-model Transaction {
-  id                  String         @id @default(uuid())
-  userId              String
-  user                User           @relation(fields: [userId], references: [id])
-  assetCode           String
-  amount              String
-  type                String         // DEPOSIT | WITHDRAW | SEP31 | SWAP
-  status              String         // PENDING, COMPLETED, FAILED
-  externalId          String?        @unique
-  stellarTxId         String?        @unique
-  createdAt           DateTime       @default(now())
-  updatedAt           DateTime       @updatedAt
-  notifications       Notification[]
-
-  // Fee tracking
-  feeAmount           String?        @default("0")
-  feeAssetCode        String?
-  feeType             String?
-
-  // SEP-31 specific fields
-  senderInfo          Json?
-  receiverInfo        Json?
-  callbackUrl         String?
-  sep31Status         String?
-  requiredInfoMessage String?
-  completedAt         DateTime?
-  refunded            Boolean        @default(false)
-
-  // SEP-38 quote binding (rate locked at submission)
-  quoteId             String?
-  quotePrice          String?
-
-  // SEP-24 claimable balance deposits to unfunded / no-trustline accounts
-  claimableBalanceId  String?
-
-   @@index([userId])
-   @@index([type])
-   @@index([status])
-   @@index([createdAt])
-   @@index([status, createdAt])
-   @@index([userId, createdAt])
-   @@index([status, updatedAt])
-   @@index([userId, status, createdAt])
-}
-
-model FeeReport {
-  id              String   @id @default(uuid())
-  reportType      String
-  startDate       DateTime
-  endDate         DateTime
-  totalFees       String
-  totalFeesXLM    String
-  operationCounts Json
-  feeBreakdown    Json
-  generatedAt     DateTime @default(now())
-  filePath        String?
-  fileType        String?
-
-  @@index([reportType])
-  @@index([startDate])
-  @@index([endDate])
-}
-
-
-
-model NotificationPreference {
-  id           String  @id @default(uuid())
-  userId       String  @unique
-  user         User    @relation(fields: [userId], references: [id])
-  emailEnabled Boolean @default(true)
-  smsEnabled   Boolean @default(false)
-  pushEnabled  Boolean @default(false)
-
-  @@index([userId])
-}
-
-enum NotificationType {
-  EMAIL
-  SMS
-  PUSH
-}
-
-enum NotificationStatus {
-  PENDING
-  SENT
-  FAILED
-}
-
-model Notification {
-  id            String             @id @default(uuid())
-  userId        String
-  transactionId String?
-  transaction   Transaction?       @relation(fields: [transactionId], references: [id])
-  type          NotificationType
-  status        NotificationStatus @default(PENDING)
-  message       String
-  createdAt     DateTime           @default(now())
-
-  @@index([userId])
-  @@index([transactionId])
-}
-
-enum KYCStatus {
-  PENDING
-  ACCEPTED
-  REJECTED
-  KYC_EXPIRING_SOON
-}
-
-model KycCustomer {
-  id          String    @id @default(uuid())
-  userId      String    @unique
-  user        User      @relation(fields: [userId], references: [id])
-  provider    String?
-  providerRef String?
-  firstName   String?
-  lastName    String?
-  email       String?
-  status      KYCStatus @default(PENDING)
-  expiresAt   DateTime?
-  extraFields Json?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
-  deletedAt   DateTime?
-
-  @@index([provider, providerRef])
-  @@index([userId])
-  @@index([status])
+  @@index([keyId])
   @@index([deletedAt])
 }
 
@@ -974,5 +564,25 @@ model AdminAuditLog {
   @@index([resource, resourceId])
   @@index([timestamp])
   @@index([previousHash])
+}
+
+// Registry of encryption key versions used for envelope encryption of PII.
+// Supports key rotation: new writes use the ACTIVE key, existing rows are
+// re-encrypted by a background migration job and their `*KeyId` columns updated.
+model EncryptionKey {
+  id          String    @id @default(uuid())
+  keyId       String    @unique // KMS key ID / ARN or libsodium key version label
+  provider    String    @default("kms") // kms | libsodium
+  algorithm   String    @default("aes-256-gcm")
+  status      String    @default("ACTIVE") // ACTIVE | ROTATING | RETIRED | REVOKED
+  createdAt   DateTime  @default(now())
+  activatedAt DateTime?
+  retiredAt   DateTime?
+  rotatedFrom String?   // Previous keyId this key replaced, if any
+  metadata    Json?
+
+  @@index([status])
+  @@index([provider])
+  @@index([createdAt])
 }
 }
