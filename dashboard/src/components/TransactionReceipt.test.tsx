@@ -35,12 +35,21 @@ describe('TransactionReceipt', () => {
     expect(screen.getByText('$1,237.50')).toBeTruthy();
   });
 
-  it('matches its rendered layout snapshot', () => {
+  it('renders the printable layout with actions, status and print date', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-27T12:00:00Z'));
-    const { container } = render(<TransactionReceipt transaction={baseTransaction} />);
-    expect(container.firstChild).toMatchSnapshot();
-    vi.useRealTimers();
+    try {
+      const { container } = render(<TransactionReceipt transaction={baseTransaction} />);
+
+      expect(container.firstChild).toHaveClass('receipt-print');
+      expect(screen.getByRole('button', { name: /print receipt/i })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /save receipt/i })).toBeTruthy();
+      expect(screen.getByText('Completed')).toBeTruthy();
+      expect(screen.getByText('SIG-8C4F2A7E9B1D5C6A')).toBeTruthy();
+      expect(screen.getByText(/Printed on/)).toHaveTextContent('Printed on 2026-08-27');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('triggers the print handler when Print Receipt is clicked', () => {

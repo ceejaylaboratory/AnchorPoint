@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ChartSkeleton } from './Skeletons';
 import { MetricsChart } from './MetricsChart';
@@ -27,10 +27,16 @@ describe('ChartSkeleton', () => {
     expect(Array.from(bars).every((bar) => bar.getAttribute('aria-hidden') === 'true')).toBe(true);
   });
 
-  it('matches its rendered shape', () => {
-    const { container } = render(<ChartSkeleton bars={[40, 60]} legend />);
+  it('renders header, legend and bars for a chart with chrome', () => {
+    render(<ChartSkeleton bars={[40, 60]} legend />);
 
-    expect(container.firstChild).toMatchSnapshot();
+    const skeleton = screen.getByTestId('chart-skeleton');
+    expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+    expect(within(skeleton).getByText('Loading chart')).toBeTruthy();
+    // Three header placeholders, two legend placeholders, then the two bars.
+    expect(skeleton.querySelectorAll('.animate-pulse')).toHaveLength(7);
+    const bars = Array.from(skeleton.querySelectorAll<HTMLElement>('[style*="height"]'));
+    expect(bars.map((bar) => bar.style.height)).toEqual(['40%', '60%']);
   });
 
   it('collapses the header row when the host chart draws no chrome', () => {
