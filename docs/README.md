@@ -10,6 +10,7 @@ This directory contains operational, security, deployment, and quality documenta
 
 ## Files
 
+- [`ENVIRONMENT_MATRIX.md`](./ENVIRONMENT_MATRIX.md) is the generated environment configuration matrix covering backend, dashboard, contracts/deployment, and Docker Compose variables for development, staging, and production, including `.env.example` parity checks.
 - [`PRODUCTION_READINESS.md`](./PRODUCTION_READINESS.md) contains the production launch checklist, environment contract, security gates, monitoring setup, and incident response procedures.
 - [`SLO.md`](./SLO.md) defines production service level objectives (availability, latency, transaction success, queue lag) and maps alerts to those SLOs.
 - [`INCIDENT_RESPONSE_RUNBOOK.md`](./INCIDENT_RESPONSE_RUNBOOK.md) documents severity levels, escalation paths, and communication procedures for production incidents.

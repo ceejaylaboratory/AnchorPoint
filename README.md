@@ -139,6 +139,8 @@ docker compose -f docker-compose.testnet.yml down
 
 ### Environment Variables
 
+See [`docs/ENVIRONMENT_MATRIX.md`](./docs/ENVIRONMENT_MATRIX.md) for the full environment matrix (development, staging, production) and every variable per component. Run `npm run validate-env-parity` to verify docs stay in sync with `.env.example` files.
+
 | Variable            | Required | Description |
 |---------------------|----------|-------------|
 | `POSTGRES_PASSWORD` | Yes      | Password for the Postgres `anchorpoint` user. |
