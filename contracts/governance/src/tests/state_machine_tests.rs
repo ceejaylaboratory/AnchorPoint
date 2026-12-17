@@ -5,7 +5,7 @@
 
 use super::setup_governance_env;
 use super::storage_verification::*;
-use crate::{GovernanceError, Phase, MIN_TIMELOCK_DELAY};
+use crate::{GovernanceError, Phase, EXECUTION_GRACE_PERIOD, MIN_TIMELOCK_DELAY};
 use soroban_sdk::{testutils::Address as _, testutils::Ledger, Address};
 
 #[test]
@@ -324,4 +324,200 @@ fn test_admin_transfer_unauthorized() {
 
     env.mock_all_auths();
     client.transfer_admin(bad_actor, &new_admin);
+}
+
+// ── Lifecycle safety checks (Issue #1803) ───────────────────────────────────
+
+/// Creates a proposal, passes it with exactly the quorum (200) and queues it.
+fn queue_passed_proposal(
+    env: &soroban_sdk::Env,
+    client: &crate::GovernanceContractClient,
+    voters: &[Address],
+) -> u32 {
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(env, "Prop"));
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 1); // Active
+    client.vote(&voters[1], &prop_id, &true, &200);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100); // Past deadline
+    client.queue(&prop_id);
+    prop_id
+}
+
+#[test]
+fn queued_proposal_expires_after_grace_period() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = queue_passed_proposal(&env, &client, &voters);
+    let proposal = client.get_proposal(&prop_id).unwrap();
+
+    env.ledger()
+        .set_sequence_number(proposal.executable_after_ledger + EXECUTION_GRACE_PERIOD + 1);
+    assert_phase(&env, prop_id, Phase::Expired);
+
+    let err = client
+        .try_execute(&prop_id)
+        .expect_err("Expired proposal must not execute");
+    assert_eq!(err, Ok(GovernanceError::ProposalExpired));
+}
+
+#[test]
+fn queued_proposal_executes_on_last_ledger_of_grace_period() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = queue_passed_proposal(&env, &client, &voters);
+    let proposal = client.get_proposal(&prop_id).unwrap();
+
+    env.ledger()
+        .set_sequence_number(proposal.executable_after_ledger + EXECUTION_GRACE_PERIOD);
+    assert_phase(&env, prop_id, Phase::Queued);
+
+    client.execute(&prop_id);
+    assert_phase(&env, prop_id, Phase::Executed);
+}
+
+#[test]
+fn expired_proposal_cannot_be_queued_again() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = queue_passed_proposal(&env, &client, &voters);
+    let proposal = client.get_proposal(&prop_id).unwrap();
+
+    env.ledger()
+        .set_sequence_number(proposal.executable_after_ledger + EXECUTION_GRACE_PERIOD + 1);
+
+    let err = client
+        .try_queue(&prop_id)
+        .expect_err("Re-queueing must not revive an expired proposal");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+}
+
+#[test]
+fn defeated_proposal_cannot_be_queued() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(&env, "Prop"));
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 1);
+    client.vote(&voters[1], &prop_id, &true, &199);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100);
+    assert_phase(&env, prop_id, Phase::Defeated);
+
+    let err = client
+        .try_queue(&prop_id)
+        .expect_err("Defeated proposal must not be queued");
+    assert_eq!(err, Ok(GovernanceError::QuorumNotReached));
+}
+
+#[test]
+fn tied_vote_is_defeated_even_with_quorum() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(&env, "Prop"));
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 1);
+    client.vote(&voters[1], &prop_id, &true, &200);
+    client.vote(&voters[2], &prop_id, &false, &200);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100);
+    assert_phase(&env, prop_id, Phase::Defeated);
+
+    let err = client
+        .try_queue(&prop_id)
+        .expect_err("Yes votes must exceed no votes");
+    assert_eq!(err, Ok(GovernanceError::QuorumNotReached));
+}
+
+#[test]
+fn active_proposal_cannot_be_queued() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(&env, "Prop"));
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 1);
+    client.vote(&voters[1], &prop_id, &true, &200);
+    assert_phase(&env, prop_id, Phase::Active);
+
+    let err = client
+        .try_queue(&prop_id)
+        .expect_err("Voting period must end before queueing");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+}
+
+#[test]
+fn passed_proposal_must_be_queued_before_execution() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(&env, "Prop"));
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 1);
+    client.vote(&voters[1], &prop_id, &true, &200);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100 + MIN_TIMELOCK_DELAY);
+    assert_phase(&env, prop_id, Phase::ExecutionPending);
+
+    let err = client
+        .try_execute(&prop_id)
+        .expect_err("Skipping the queue and timelock must fail");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+}
+
+#[test]
+fn executed_proposal_cannot_be_executed_queued_or_cancelled_again() {
+    let (env, client, voters) = setup_governance_env();
+    let admin = client.get_admin();
+    let prop_id = queue_passed_proposal(&env, &client, &voters);
+    let proposal = client.get_proposal(&prop_id).unwrap();
+    env.ledger()
+        .set_sequence_number(proposal.executable_after_ledger);
+    client.execute(&prop_id);
+
+    let err = client
+        .try_execute(&prop_id)
+        .expect_err("Double execution must fail");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+
+    let err = client
+        .try_queue(&prop_id)
+        .expect_err("Executed proposal must not be re-queued");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+
+    let err = client
+        .try_cancel(&admin, &prop_id)
+        .expect_err("Executed proposal must not be cancelled");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+    assert_phase(&env, prop_id, Phase::Executed);
+}
+
+#[test]
+fn queued_proposal_cannot_be_queued_twice() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = queue_passed_proposal(&env, &client, &voters);
+    let proposal = client.get_proposal(&prop_id).unwrap();
+
+    let err = client
+        .try_queue(&prop_id)
+        .expect_err("Re-queueing would push the timelock out");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+    assert_eq!(
+        client.get_proposal(&prop_id).unwrap().executable_after_ledger,
+        proposal.executable_after_ledger
+    );
+}
+
+#[test]
+fn vote_before_voting_start_is_rejected() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(&env, "Prop"));
+    assert_phase(&env, prop_id, Phase::Draft);
+
+    let err = client
+        .try_vote(&voters[1], &prop_id, &true, &200)
+        .expect_err("Draft proposals do not accept votes");
+    assert_eq!(err, Ok(GovernanceError::InvalidPhase));
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn creator_cannot_cancel_once_voting_has_started() {
+    let (env, client, voters) = setup_governance_env();
+    let prop_id = client.create_proposal(&voters[0], &soroban_sdk::String::from_str(&env, "Prop"));
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 1); // Active
+
+    client.cancel(&voters[0], &prop_id);
 }
