@@ -19,6 +19,13 @@ dist-ssr/
 build/
 coverage/
 *.tsbuildinfo
+.nyc_output/
+lcov.info
+junit*.xml
+test-results/
+playwright-report/
+.vite/
+.cache/
 
 # Environment & Secrets
 .env
@@ -60,12 +67,26 @@ pnpm-debug.log*
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+*~
+*.bak
+*.orig
+*.rej
+.history/
 
 # Testing
 mutants.out/
 mutants.out.old/
 test_snapshots/
 **/test_snapshots/
+*.snap.new
+
+# Local databases and generated outputs
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+deployed-contracts.json
+cargo-audit.json
 
 # Dev-only scripts and scratch data
 create_issues.js

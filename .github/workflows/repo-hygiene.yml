@@ -1,0 +1,23 @@
+name: Repo Hygiene
+
+# Fails when generated files, local junk or large files are committed (#1819).
+# The same check runs locally with ./scripts/check-repo-hygiene.sh.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Tracked files check
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for generated, ignored or large tracked files
+        run: bash scripts/check-repo-hygiene.sh
