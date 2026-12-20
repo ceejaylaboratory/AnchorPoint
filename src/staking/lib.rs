@@ -242,14 +242,24 @@ impl StakingContract {
     pub fn set_penalty_recipient(env: Env, recipient: Address) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
+        assert!(
+            recipient != env.current_contract_address(),
+            "invalid fee recipient"
+        );
         env.storage()
             .instance()
             .set(&DataKey::PenaltyRecipient, &recipient);
+        env.events()
+            .publish((symbol_short!("pen_rcpt"), admin), recipient);
     }
 
     pub fn set_penalty_pool(env: Env, penalty_pool: Address) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
+        assert!(
+            penalty_pool != env.current_contract_address(),
+            "invalid fee recipient"
+        );
         env.storage()
             .instance()
             .set(&DataKey::PenaltyPool, &penalty_pool);

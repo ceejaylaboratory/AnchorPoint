@@ -221,6 +221,10 @@ impl FlashLoanProvider {
             .get(&DataKey::Admin)
             .expect("admin not set");
         admin.require_auth();
+        assert!(
+            address != env.current_contract_address(),
+            "invalid fee recipient"
+        );
         env.storage().instance().set(&DataKey::RewardPool, &address);
         env.events()
             .publish((symbol_short!("reward"),), address);
@@ -650,6 +654,26 @@ mod pause_tests {
         let env = Env::default();
         let (client, _admin, _contract_id) = setup(&env);
         client.set_fee_bps(&5);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid fee recipient")]
+    fn set_reward_pool_rejects_self_address() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, contract_id) = setup(&env);
+        client.set_reward_pool(&contract_id);
+    }
+
+    #[test]
+    fn set_fee_bps_accepts_boundary_values() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        client.set_fee_bps(&0);
+        assert_eq!(client.get_fee_bps(), 0);
+        client.set_fee_bps(&10_000);
+        assert_eq!(client.get_fee_bps(), 10_000);
     }
 
     // Silence unused import warnings for token clients used only in some tests.
