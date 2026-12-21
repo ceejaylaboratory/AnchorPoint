@@ -20,6 +20,10 @@
 //! * `initialize` is one-time; subsequent calls panic.
 //! * `upgrade` requires `admin.require_auth()` — only the admin key can
 //!   change the implementation.
+//! * `request_upgrade` rejects a zero hash and a hash that is already
+//!   deployed, and `execute_upgrade` / `rollback_upgrade` require the admin to
+//!   authorize on top of the approval quorum and the timelock: collecting
+//!   approvals is not by itself permission to deploy new code.
 //! * `transfer_admin` requires auth from the *current* admin.
 
 use soroban_sdk::{
@@ -48,6 +52,11 @@ pub enum ContractError {
     /// candidate implementation does not satisfy the proxy's interface
     /// requirements.  The current implementation is left unchanged.
     InvalidImplementation = 1,
+    /// The candidate WASM hash is the one already deployed, so executing it
+    /// would change nothing while consuming an upgrade slot.
+    WasmUnchanged = 2,
+    /// No previous WASM hash was recorded, so there is nothing to roll back to.
+    NoPreviousWasm = 3,
 }
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
@@ -72,6 +81,13 @@ pub enum DataKey {
     PendingImplementation,
     /// Timestamp when the proposed implementation swap can execute.
     PendingImplementationUnlocksAt,
+    /// WASM hash currently deployed by this proxy.
+    CurrentWasmHash,
+    /// WASM hash deployed before the most recent upgrade, kept so a bad
+    /// upgrade can be reverted without a new proposal.
+    PreviousWasmHash,
+    /// Monotonic counter incremented on every executed WASM upgrade.
+    UpgradeVersion,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -343,7 +359,15 @@ impl ProxyContract {
 
     /// Execute a pending WASM upgrade once the timelock has expired and
     /// enough approvals have been collected.
-    pub fn execute_upgrade(env: Env) {
+    ///
+    /// Reaching the approval quorum is not itself an authorization: only the
+    /// admin may hand the deployer a new WASM hash, so `caller` must be the
+    /// recorded admin and must authorize. The pending hash is validated again
+    /// here rather than trusting the copy written by `request_upgrade`.
+    pub fn execute_upgrade(env: Env, caller: Address) {
+        caller.require_auth();
+        Self::assert_admin(&env, &caller);
+
         let wasm_hash: BytesN<32> = env
             .storage()
             .instance()
@@ -378,7 +402,31 @@ impl ProxyContract {
             required,
         );
 
+        Self::validate_wasm_hash(&env, &wasm_hash);
+
+        let previous_hash: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::CurrentWasmHash);
+        let old_version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeVersion)
+            .unwrap_or(0);
+        let new_version = old_version
+            .checked_add(1)
+            .expect("upgrade version overflow");
+
         env.deployer().update_current_contract_wasm(wasm_hash.clone());
+
+        match previous_hash.clone() {
+            Some(old) => env.storage().instance().set(&DataKey::PreviousWasmHash, &old),
+            None => env.storage().instance().remove(&DataKey::PreviousWasmHash),
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CurrentWasmHash, &wasm_hash);
+        env.storage()
+            .instance()
+            .set(&DataKey::UpgradeVersion, &new_version);
 
         env.storage().instance().remove(&DataKey::PendingWasmHash);
         env.storage().instance().remove(&DataKey::PendingUnlocksAt);
@@ -386,7 +434,50 @@ impl ProxyContract {
 
         env.events().publish(
             (symbol_short!("upgraded"),),
-            (wasm_hash,),
+            (old_version, new_version, previous_hash, wasm_hash),
+        );
+    }
+
+    /// Re-deploy the WASM hash that was active before the most recent upgrade
+    /// (admin only).  The version counter keeps moving forward so indexers can
+    /// order the rollback, and the two hashes swap places so a second rollback
+    /// returns to the upgraded build.
+    pub fn rollback_upgrade(env: Env, caller: Address) {
+        caller.require_auth();
+        Self::assert_admin(&env, &caller);
+
+        let previous: BytesN<32> = match env.storage().instance().get(&DataKey::PreviousWasmHash) {
+            Some(previous) => previous,
+            None => panic!("{:?}", ContractError::NoPreviousWasm),
+        };
+
+        let current: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::CurrentWasmHash);
+        let old_version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeVersion)
+            .unwrap_or(0);
+        let new_version = old_version
+            .checked_add(1)
+            .expect("upgrade version overflow");
+
+        env.deployer().update_current_contract_wasm(previous.clone());
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CurrentWasmHash, &previous);
+        match current.clone() {
+            Some(old) => env.storage().instance().set(&DataKey::PreviousWasmHash, &old),
+            None => env.storage().instance().remove(&DataKey::PreviousWasmHash),
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::UpgradeVersion, &new_version);
+
+        env.events().publish(
+            (symbol_short!("upg_rb"),),
+            (old_version, new_version, current, previous),
         );
     }
 
@@ -485,6 +576,26 @@ impl ProxyContract {
             .unwrap_or(DEFAULT_REQUIRED_APPROVALS)
     }
 
+    /// Return the WASM hash currently deployed, or None before the first
+    /// executed upgrade.
+    pub fn get_current_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::CurrentWasmHash)
+    }
+
+    /// Return the WASM hash that [`ProxyContract::rollback_upgrade`] would
+    /// restore, or None when there is nothing to roll back to.
+    pub fn get_previous_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::PreviousWasmHash)
+    }
+
+    /// Return how many WASM upgrades have been executed against this proxy.
+    pub fn get_upgrade_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::UpgradeVersion)
+            .unwrap_or(0)
+    }
+
     /// Return true if the address is an authorized approver.
     pub fn is_approver(env: Env, addr: Address) -> bool {
         let approvers: Vec<Address> = env
@@ -522,14 +633,22 @@ impl ProxyContract {
 
     /// Validate a candidate WASM hash before it is accepted into the upgrade
     /// pipeline.  An all-zero hash is a sentinel that indicates "no hash
-    /// provided", so it is explicitly rejected.
+    /// provided", so it is explicitly rejected.  A hash equal to the one already
+    /// deployed is rejected too: it would burn the timelock and the approval
+    /// round while leaving the contract byte-identical.
     ///
     /// # Panics
     /// Panics with `ContractError::InvalidImplementation` if `wasm_hash` is
-    /// the zero hash.  The current contract state is left entirely unchanged.
+    /// the zero hash, or `ContractError::WasmUnchanged` if it is already
+    /// deployed.  The current contract state is left entirely unchanged.
     fn validate_wasm_hash(env: &Env, wasm_hash: &BytesN<32>) {
         if *wasm_hash == BytesN::from_array(env, &[0u8; 32]) {
             panic!("{:?}", ContractError::InvalidImplementation);
+        }
+        let current: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::CurrentWasmHash);
+        if current.as_ref() == Some(wasm_hash) {
+            panic!("{:?}", ContractError::WasmUnchanged);
         }
     }
 }
@@ -928,7 +1047,7 @@ mod tests {
     #[test]
     fn test_execute_upgrade_after_approvals_and_timelock() {
         let env = Env::default();
-        let (proxy, _admin, approver1, approver2) = upgrade_setup(&env);
+        let (proxy, admin, approver1, approver2) = upgrade_setup(&env);
         let hash = BytesN::from_array(&env, &[1u8; 32]);
         proxy.request_upgrade(&hash);
         proxy.approve_upgrade(&approver1);
@@ -938,32 +1057,32 @@ mod tests {
         assert!(unlock_time > 0);
         env.ledger().with_mut(|l| l.timestamp = unlock_time + 1);
 
-        proxy.execute_upgrade();
+        proxy.execute_upgrade(&admin);
     }
 
     #[test]
     #[should_panic(expected = "timelock has not expired yet")]
     fn test_execute_upgrade_before_timelock_panics() {
         let env = Env::default();
-        let (proxy, _admin, approver1, approver2) = upgrade_setup(&env);
+        let (proxy, admin, approver1, approver2) = upgrade_setup(&env);
         let hash = BytesN::from_array(&env, &[1u8; 32]);
         proxy.request_upgrade(&hash);
         proxy.approve_upgrade(&approver1);
         proxy.approve_upgrade(&approver2);
         // Do NOT advance ledger — timelock hasn't expired
-        proxy.execute_upgrade();
+        proxy.execute_upgrade(&admin);
     }
 
     #[test]
     #[should_panic(expected = "not enough approvals")]
     fn test_execute_upgrade_without_approvals_panics() {
         let env = Env::default();
-        let (proxy, _admin, _a1, _a2) = upgrade_setup(&env);
+        let (proxy, admin, _a1, _a2) = upgrade_setup(&env);
         let hash = BytesN::from_array(&env, &[1u8; 32]);
         proxy.request_upgrade(&hash);
         let unlock_time = proxy.get_pending_unlock_time();
         env.ledger().with_mut(|l| l.timestamp = unlock_time + 1);
-        proxy.execute_upgrade();
+        proxy.execute_upgrade(&admin);
     }
 
     #[test]
@@ -999,4 +1118,189 @@ mod tests {
         // approver2 should no longer be able to approve
         assert!(!proxy.is_approver(&approver2));
     }
+
+    #[test]
+    fn test_upgrade_metadata_getters_start_empty() {
+        let env = Env::default();
+        let (proxy, _admin, _a1, _a2) = upgrade_setup(&env);
+        assert_eq!(proxy.get_current_wasm_hash(), None);
+        assert_eq!(proxy.get_previous_wasm_hash(), None);
+        assert_eq!(proxy.get_upgrade_version(), 0);
+    }
+
+    /// A hash that is already installed would be a no-op upgrade, so it is
+    /// rejected before the timelock can be spent on it.
+    #[test]
+    #[should_panic(expected = "WasmUnchanged")]
+    fn test_request_upgrade_rejects_the_already_deployed_hash() {
+        let env = Env::default();
+        let (proxy, _admin, _a1, _a2) = upgrade_setup(&env);
+        let hash = BytesN::from_array(&env, &[1u8; 32]);
+        let proxy_id = proxy.address.clone();
+        env.as_contract(&proxy_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::CurrentWasmHash, &hash);
+        });
+        proxy.request_upgrade(&hash);
+    }
+
+    #[test]
+    fn test_execute_upgrade_requires_caller_auth() {
+        let env = Env::default();
+        let (proxy, admin, approver1, approver2) = upgrade_setup(&env);
+        let hash = BytesN::from_array(&env, &[1u8; 32]);
+        proxy.request_upgrade(&hash);
+        proxy.approve_upgrade(&approver1);
+        proxy.approve_upgrade(&approver2);
+        let unlock_time = proxy.get_pending_unlock_time();
+        env.ledger().with_mut(|l| l.timestamp = unlock_time + 1);
+
+        env.mock_auths(&[]);
+        assert!(proxy.try_execute_upgrade(&admin).is_err());
+    }
+
+    /// The approval quorum is a delay, not a permission: a non-admin cannot deploy
+    /// code even with every approver signed off.
+    #[test]
+    #[should_panic(expected = "caller is not admin")]
+    fn test_execute_upgrade_rejects_a_non_admin_caller() {
+        let env = Env::default();
+        let (proxy, _admin, approver1, approver2) = upgrade_setup(&env);
+        let hash = BytesN::from_array(&env, &[1u8; 32]);
+        proxy.request_upgrade(&hash);
+        proxy.approve_upgrade(&approver1);
+        proxy.approve_upgrade(&approver2);
+        let unlock_time = proxy.get_pending_unlock_time();
+        env.ledger().with_mut(|l| l.timestamp = unlock_time + 1);
+
+        let stranger = Address::generate(&env);
+        proxy.execute_upgrade(&stranger);
+    }
+
+    #[test]
+    fn test_rollback_upgrade_without_history_reverts() {
+        let env = Env::default();
+        let (proxy, admin, _a1, _a2) = upgrade_setup(&env);
+        assert!(proxy.try_rollback_upgrade(&admin).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not admin")]
+    fn test_rollback_upgrade_rejects_a_non_admin_caller() {
+        let env = Env::default();
+        let (proxy, _admin, _a1, _a2) = upgrade_setup(&env);
+        let stranger = Address::generate(&env);
+        proxy.rollback_upgrade(&stranger);
+    }
+
+    #[test]
+    fn test_rollback_upgrade_requires_caller_auth() {
+        let env = Env::default();
+        let (proxy, admin, _a1, _a2) = upgrade_setup(&env);
+        env.mock_auths(&[]);
+        assert!(proxy.try_rollback_upgrade(&admin).is_err());
+    }
+
+    /// A rollback swaps the two hashes so a second rollback returns to the build
+    /// that was just abandoned, while the version keeps moving forward so indexers
+    /// can order the events.
+    #[test]
+    fn test_rollback_upgrade_swaps_hashes_and_bumps_version() {
+        let env = Env::default();
+        let (proxy, admin, _a1, _a2) = upgrade_setup(&env);
+        let current = BytesN::from_array(&env, &[9u8; 32]);
+        let previous = BytesN::from_array(&env, &[8u8; 32]);
+        let proxy_id = proxy.address.clone();
+        env.as_contract(&proxy_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::CurrentWasmHash, &current);
+            env.storage()
+                .instance()
+                .set(&DataKey::PreviousWasmHash, &previous);
+            env.storage().instance().set(&DataKey::UpgradeVersion, &4u32);
+        });
+
+        proxy.rollback_upgrade(&admin);
+
+        let (version, installed, restored): (
+            u32,
+            Option<BytesN<32>>,
+            Option<BytesN<32>>,
+        ) = env.as_contract(&proxy_id, || {
+            (
+                env.storage()
+                    .instance()
+                    .get(&DataKey::UpgradeVersion)
+                    .unwrap_or(0),
+                env.storage().instance().get(&DataKey::CurrentWasmHash),
+                env.storage().instance().get(&DataKey::PreviousWasmHash),
+            )
+        });
+        assert_eq!(version, 5);
+        assert_eq!(installed, Some(previous));
+        assert_eq!(restored, Some(current));
+    }
+
+    /// Test-side snapshot of the upgrade bookkeeping, read straight from
+    /// instance storage so the assertions survive the WASM swap.
+    struct UpgradeState {
+        version: u32,
+        current: Option<BytesN<32>>,
+        previous: Option<BytesN<32>>,
+        pending: Option<BytesN<32>>,
+    }
+
+    /// Every executed upgrade advances the version, remembers the hash it
+    /// replaced, and clears the pending slot so the same quorum cannot authorize
+    /// a second deployment.
+    #[test]
+    fn test_execute_upgrade_records_version_and_previous_hash() {
+        let env = Env::default();
+        let (proxy, admin, approver1, approver2) = upgrade_setup(&env);
+        let first = BytesN::from_array(&env, &[1u8; 32]);
+        let second = BytesN::from_array(&env, &[2u8; 32]);
+        let proxy_id = proxy.address.clone();
+
+        let read_state = |env: &Env| -> UpgradeState {
+            env.as_contract(&proxy_id, || UpgradeState {
+                version: env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::UpgradeVersion)
+                    .unwrap_or(0),
+                current: env.storage().instance().get(&DataKey::CurrentWasmHash),
+                previous: env.storage().instance().get(&DataKey::PreviousWasmHash),
+                pending: env.storage().instance().get(&DataKey::PendingWasmHash),
+            })
+        };
+
+        proxy.request_upgrade(&first);
+        proxy.approve_upgrade(&approver1);
+        proxy.approve_upgrade(&approver2);
+        let unlock_time = proxy.get_pending_unlock_time();
+        env.ledger().with_mut(|l| l.timestamp = unlock_time + 1);
+        proxy.execute_upgrade(&admin);
+
+        let state = read_state(&env);
+        assert_eq!(state.version, 1);
+        assert_eq!(state.current, Some(first.clone()));
+        assert_eq!(state.previous, None);
+        assert_eq!(state.pending, None);
+
+        proxy.request_upgrade(&second);
+        proxy.approve_upgrade(&approver1);
+        proxy.approve_upgrade(&approver2);
+        let unlock_time = proxy.get_pending_unlock_time();
+        env.ledger().with_mut(|l| l.timestamp = unlock_time + 1);
+        proxy.execute_upgrade(&admin);
+
+        let state = read_state(&env);
+        assert_eq!(state.version, 2);
+        assert_eq!(state.current, Some(second));
+        assert_eq!(state.previous, Some(first));
+        assert_eq!(state.pending, None);
+    }
+
 }

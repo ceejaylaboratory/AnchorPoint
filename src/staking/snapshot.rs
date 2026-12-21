@@ -43,6 +43,8 @@ pub enum DataKey {
     ParticipantCount,
     /// Historic epoch snapshot with comprehensive metrics.
     EpochSnapshot(u32),
+    /// Address authorised to change privileged configuration.
+    Admin,
 }
 
 #[contracttype]
@@ -63,7 +65,23 @@ pub struct SnapshotStaking;
 
 #[contractimpl]
 impl SnapshotStaking {
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the emergency circuit-breaker registry consulted by `stake` and
+    /// `unstake`. Restricted to the admin recorded by `initialize`: the registry
+    /// decides whether staking is halted, so an unauthenticated setter could
+    /// install one that never trips.
+    pub fn set_security_registry(
+        env: soroban_sdk::Env,
+        caller: soroban_sdk::Address,
+        registry: soroban_sdk::Address,
+    ) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("initialize before setting the security registry");
+        caller.require_auth();
+        assert!(caller == admin, "only admin can set security registry");
+
         if env
             .storage()
             .instance()
@@ -74,15 +92,20 @@ impl SnapshotStaking {
         env.storage()
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
+        env.events()
+            .publish((symbol_short!("sec_reg"),), (admin, registry));
     }
 
     // ── Admin ─────────────────────────────────────────────────────────────
 
     /// Initialise the contract. Must be called once before any other function.
-    pub fn initialize(env: Env) {
+    /// `admin` owns the privileged configuration entry points.
+    pub fn initialize(env: Env, admin: Address) {
         if env.storage().instance().has(&DataKey::SnapshotEpoch) {
             panic!("already initialized");
         }
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
             .set(&DataKey::SnapshotEpoch, &0_u32);
@@ -369,10 +392,23 @@ mod tests {
         env.mock_all_auths();
         let id = env.register(SnapshotStaking, ());
         let client = SnapshotStakingClient::new(&env, &id);
-        client.initialize();
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
         let alice = Address::generate(&env);
         let bob = Address::generate(&env);
         (env, client, alice, bob)
+    }
+
+    /// Same as `setup`, but hands back the admin so privileged calls can be made.
+    fn setup_with_admin() -> (Env, SnapshotStakingClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(SnapshotStaking, ());
+        let client = SnapshotStakingClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let alice = Address::generate(&env);
+        (env, client, admin, alice)
     }
 
     #[test]
@@ -491,26 +527,34 @@ mod tests {
     #[test]
     #[should_panic(expected = "contract is paused")]
     fn test_pause_stake() {
-        let (env, client, alice, _bob) = setup();
+        let (env, client, admin, alice) = setup_with_admin();
         let registry_id = env.register(MockRegistry, ());
         let registry_client = MockRegistryClient::new(&env, &registry_id);
         registry_client.set_paused(&true);
 
-        client.set_security_registry(&registry_id);
+        client.set_security_registry(&admin, &registry_id);
         client.stake(&alice, &100);
+    }
+
+    #[test]
+    #[should_panic(expected = "only admin can set security registry")]
+    fn test_set_security_registry_rejects_non_admin() {
+        let (env, client, _admin, alice) = setup_with_admin();
+        let registry_id = env.register(MockRegistry, ());
+        client.set_security_registry(&alice, &registry_id);
     }
 
     #[test]
     #[should_panic(expected = "contract is paused")]
     fn test_pause_unstake() {
-        let (env, client, alice, _bob) = setup();
+        let (env, client, admin, alice) = setup_with_admin();
         let registry_id = env.register(MockRegistry, ());
         let registry_client = MockRegistryClient::new(&env, &registry_id);
 
         client.stake(&alice, &1000);
 
         registry_client.set_paused(&true);
-        client.set_security_registry(&registry_id);
+        client.set_security_registry(&admin, &registry_id);
         client.unstake(&alice, &100);
     }
 

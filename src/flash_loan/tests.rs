@@ -190,6 +190,114 @@ mod tests {
     }
     use mock_batch_receiver_success::{MockBatchReceiverSuccess, MockBatchReceiverSuccessClient};
 
+    mod mock_batch_receiver_reentrant {
+        use super::*;
+
+        /// Batch receiver that re-opens a multi-asset flash loan from inside the
+        /// provider's callback.
+        #[contract]
+        pub struct MockBatchReceiverReentrantMulti;
+
+        #[contractimpl]
+        impl MockBatchReceiverReentrantMulti {
+            pub fn execute_batch_loan(env: Env, loans: Vec<LoanDetail>) {
+                let provider = Self::provider(&env);
+                let first = loans.get(0).unwrap();
+
+                let mut tokens = Vec::new(&env);
+                let mut amounts = Vec::new(&env);
+                tokens.push_back(first.token);
+                amounts.push_back(first.amount);
+
+                FlashLoanProviderClient::new(&env, &provider)
+                    .flash_loan_multi(&env.current_contract_address(), &tokens, &amounts);
+            }
+
+            pub fn set_provider(env: Env, provider: Address) {
+                env.storage()
+                    .instance()
+                    .set(&symbol_short!("provider"), &provider);
+            }
+
+            fn provider(env: &Env) -> Address {
+                env.storage()
+                    .instance()
+                    .get(&symbol_short!("provider"))
+                    .unwrap()
+            }
+        }
+
+        /// Batch receiver that reaches for the single-asset entry point instead.
+        #[contract]
+        pub struct MockBatchReceiverReentrantSingle;
+
+        #[contractimpl]
+        impl MockBatchReceiverReentrantSingle {
+            pub fn execute_batch_loan(env: Env, loans: Vec<LoanDetail>) {
+                let provider = Self::provider(&env);
+                let first = loans.get(0).unwrap();
+
+                FlashLoanProviderClient::new(&env, &provider).flash_loan(
+                    &env.current_contract_address(),
+                    &first.token,
+                    &first.amount,
+                );
+            }
+
+            pub fn set_provider(env: Env, provider: Address) {
+                env.storage()
+                    .instance()
+                    .set(&symbol_short!("provider"), &provider);
+            }
+
+            fn provider(env: &Env) -> Address {
+                env.storage()
+                    .instance()
+                    .get(&symbol_short!("provider"))
+                    .unwrap()
+            }
+        }
+    }
+    use mock_batch_receiver_reentrant::{
+        MockBatchReceiverReentrantMulti, MockBatchReceiverReentrantMultiClient,
+        MockBatchReceiverReentrantSingle, MockBatchReceiverReentrantSingleClient,
+    };
+
+    mod mock_receiver_reentrant {
+        use super::*;
+
+        /// Single-asset receiver that tries to escalate into a multi-asset loan
+        /// while the provider still holds the lock for the outer loan.
+        #[contract]
+        pub struct MockReceiverReentrantMulti;
+
+        #[contractimpl]
+        impl MockReceiverReentrantMulti {
+            pub fn execute_loan(env: Env, token: Address, amount: i128, _fee: i128) {
+                let provider = env
+                    .storage()
+                    .instance()
+                    .get::<_, Address>(&symbol_short!("provider"))
+                    .unwrap();
+
+                let mut tokens = Vec::new(&env);
+                let mut amounts = Vec::new(&env);
+                tokens.push_back(token);
+                amounts.push_back(amount);
+
+                FlashLoanProviderClient::new(&env, &provider)
+                    .flash_loan_multi(&env.current_contract_address(), &tokens, &amounts);
+            }
+
+            pub fn set_provider(env: Env, provider: Address) {
+                env.storage()
+                    .instance()
+                    .set(&symbol_short!("provider"), &provider);
+            }
+        }
+    }
+    use mock_receiver_reentrant::{MockReceiverReentrantMulti, MockReceiverReentrantMultiClient};
+
     mod mock_batch_receiver_failure {
         use super::*;
 
@@ -1198,5 +1306,151 @@ mod tests {
 
         // Second call must panic with "admin already set".
         client.initialize_admin(&admin);
+    }
+    #[test]
+    #[should_panic(expected = "only admin can set security registry")]
+    fn test_set_security_registry_rejects_non_admin() {
+        let env = Env::default();
+        let (_provider_id, _token_id, _admin, client) = setup_with_admin(&env);
+        let stranger = Address::generate(&env);
+        client.set_security_registry(&stranger, &Address::generate(&env));
+    }
+
+    #[test]
+    fn test_set_security_registry_requires_admin_auth() {
+        let env = Env::default();
+        let (_provider_id, _token_id, admin, client) = setup_with_admin(&env);
+
+        env.mock_auths(&[]);
+        assert!(client
+            .try_set_security_registry(&admin, &Address::generate(&env))
+            .is_err());
+    }
+
+    #[test]
+    fn test_set_security_registry_reverts_before_admin_is_set() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(FlashLoanProvider, ());
+        let client = FlashLoanProviderClient::new(&env, &contract_id);
+
+        assert!(client
+            .try_set_security_registry(
+                &Address::generate(&env),
+                &Address::generate(&env)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn test_admin_can_set_security_registry() {
+        let env = Env::default();
+        let (provider_id, _token_id, admin, client) = setup_with_admin(&env);
+        let registry = Address::generate(&env);
+
+        client.set_security_registry(&admin, &registry);
+
+        let stored: Address = env.as_contract(&provider_id, || {
+            env.storage()
+                .instance()
+                .get(&soroban_sdk::symbol_short!("sec_reg"))
+                .unwrap()
+        });
+        assert_eq!(stored, registry);
+    }
+    // -------------------------------------------------------------------------
+    // Reentrancy guard tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_flash_loan_multi_blocks_nested_multi_loan() {
+        let env = Env::default();
+        let (provider_id, token_ids, _admin) = setup_multiple_tokens(&env, 2);
+
+        let receiver_id = env.register(MockBatchReceiverReentrantMulti, ());
+        MockBatchReceiverReentrantMultiClient::new(&env, &receiver_id)
+            .set_provider(&provider_id);
+
+        let provider_client = FlashLoanProviderClient::new(&env, &provider_id);
+        let mut tokens = Vec::new(&env);
+        let mut amounts = Vec::new(&env);
+        tokens.push_back(token_ids.get(0).unwrap());
+        amounts.push_back(100_000_i128);
+        tokens.push_back(token_ids.get(1).unwrap());
+        amounts.push_back(50_000_i128);
+
+        let result = provider_client.try_flash_loan_multi(&receiver_id, &tokens, &amounts);
+        assert!(
+            result.is_err(),
+            "flash_loan_multi must not be re-enterable from the borrower callback"
+        );
+    }
+
+    #[test]
+    fn test_flash_loan_multi_blocks_nested_single_loan() {
+        let env = Env::default();
+        let (provider_id, token_ids, _admin) = setup_multiple_tokens(&env, 1);
+
+        let receiver_id = env.register(MockBatchReceiverReentrantSingle, ());
+        MockBatchReceiverReentrantSingleClient::new(&env, &receiver_id)
+            .set_provider(&provider_id);
+
+        let provider_client = FlashLoanProviderClient::new(&env, &provider_id);
+        let mut tokens = Vec::new(&env);
+        let mut amounts = Vec::new(&env);
+        tokens.push_back(token_ids.get(0).unwrap());
+        amounts.push_back(100_000_i128);
+
+        let result = provider_client.try_flash_loan_multi(&receiver_id, &tokens, &amounts);
+        assert!(
+            result.is_err(),
+            "flash_loan must reject a re-entry issued while a batch loan is open"
+        );
+    }
+
+    #[test]
+    fn test_flash_loan_blocks_nested_multi_loan() {
+        let env = Env::default();
+        let (provider_id, token_id, _, _) = setup(&env);
+
+        let receiver_id = env.register(MockReceiverReentrantMulti, ());
+        MockReceiverReentrantMultiClient::new(&env, &receiver_id).set_provider(&provider_id);
+
+        let provider_client = FlashLoanProviderClient::new(&env, &provider_id);
+        fund_receiver_fee(&env, &token_id, &receiver_id, 100_000, 5);
+
+        let result = provider_client.try_flash_loan(&receiver_id, &token_id, &100_000);
+        assert!(
+            result.is_err(),
+            "flash_loan_multi must reject a re-entry issued while a single loan is open"
+        );
+    }
+
+    #[test]
+    fn test_flash_loan_multi_releases_lock_after_success() {
+        let env = Env::default();
+        let (provider_id, token_ids, _admin) = setup_multiple_tokens(&env, 1);
+        let token_id = token_ids.get(0).unwrap();
+
+        let receiver_id = env.register(MockBatchReceiverSuccess, ());
+        let receiver_client = MockBatchReceiverSuccessClient::new(&env, &receiver_id);
+        receiver_client.set_provider(&provider_id);
+
+        let provider_client = FlashLoanProviderClient::new(&env, &provider_id);
+        let mut tokens = Vec::new(&env);
+        let mut amounts = Vec::new(&env);
+        tokens.push_back(token_id.clone());
+        amounts.push_back(100_000_i128);
+        fund_batch_receiver_fees_separate(&env, &tokens, &amounts, &receiver_id, 5);
+        let fee = fee_for(100_000, 5);
+
+        provider_client.flash_loan_multi(&receiver_id, &tokens, &amounts);
+        // A second, sequential batch loan must not trip the lock.
+        provider_client.flash_loan_multi(&receiver_id, &tokens, &amounts);
+
+        assert_eq!(
+            balance(&env, &token_id, &provider_id),
+            1_000_000 + fee * 2
+        );
     }
 }
