@@ -11,6 +11,7 @@ This directory contains operational, security, deployment, and quality documenta
 ## Files
 
 - [`PRODUCTION_READINESS.md`](./PRODUCTION_READINESS.md) contains the production launch checklist, environment contract, security gates, monitoring setup, and incident response procedures.
+- [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](./PRODUCTION_DEPLOYMENT_RUNBOOK.md) provides the step-by-step production deployment and rollback guide, including prerequisites, migrations, health checks, smoke tests, and Docker/Kubernetes/Terraform notes.
 - [`SLO.md`](./SLO.md) defines production service level objectives (availability, latency, transaction success, queue lag) and maps alerts to those SLOs.
 - [`INCIDENT_RESPONSE_RUNBOOK.md`](./INCIDENT_RESPONSE_RUNBOOK.md) documents severity levels, escalation paths, and communication procedures for production incidents.
 - [`TESTNET_DEPLOYMENT_ARCHITECTURE.md`](./TESTNET_DEPLOYMENT_ARCHITECTURE.md) describes the existing testnet service topology and request flow.
