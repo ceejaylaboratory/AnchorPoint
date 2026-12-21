@@ -9,10 +9,16 @@ jest.mock('../lib/prisma', () => ({
       findMany: jest.fn(),
       createMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
+    systemConfig: {
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
     $transaction: jest.fn(async (fn: any) =>
       fn({
         contractEvent: {
           findFirst: jest.fn().mockResolvedValue({ ledger: 150 }),
+        },
+        systemConfig: {
+          upsert: jest.fn(),
         },
       })
     ),
@@ -28,18 +34,20 @@ jest.mock('@stellar/stellar-sdk', () => ({
   },
   xdr: {
     ScVal: {
-      fromXDR: jest.fn(() => ({})),
+      fromXDR: jest.fn((value: unknown) => value),
     },
   },
-  scValToNative: jest.fn(() => 'native'),
+  scValToNative: jest.fn((value: unknown) => value),
 }));
 
 import prisma from '../lib/prisma';
 import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
+import { metricsService } from './metrics.service';
 
 describe('EventIndexerService bulk indexing', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    metricsService.reset();
   });
 
   it('exports a batch size of 50 ledgers', () => {
@@ -104,6 +112,96 @@ describe('EventIndexerService bulk indexing', () => {
     expect(prisma.$transaction).toHaveBeenCalled();
     expect(xdr.ScVal.fromXDR).toHaveBeenCalled();
     expect(scValToNative).toHaveBeenCalled();
+  });
+
+  it('updates pause metrics for indexed pause and unpause events', async () => {
+    const getLatestLedger = jest.fn().mockResolvedValue({ sequence: 200 });
+    const getEvents = jest.fn().mockResolvedValue({
+      events: [
+        {
+          id: 'pause-evt',
+          contractId: 'CABC',
+          ledger: 101,
+          ledgerClosedAt: '2026-01-01T00:00:00Z',
+          txHash: 'pause-hash',
+          topic: ['paused'],
+          value: 'admin',
+          type: 'contract',
+        },
+        {
+          id: 'unpause-evt',
+          contractId: 'CABC',
+          ledger: 102,
+          ledgerClosedAt: '2026-01-01T00:01:00Z',
+          txHash: 'unpause-hash',
+          topic: ['unpaused'],
+          value: 'admin',
+          type: 'contract',
+        },
+      ],
+    });
+
+    (rpc.Server as jest.Mock).mockImplementation(() => ({
+      getLatestLedger,
+      getEvents,
+    }));
+    (prisma.contractEvent.findFirst as jest.Mock).mockResolvedValue({ ledger: 100 });
+
+    const service = new EventIndexerService('https://example.invalid');
+    await service.indexEvents();
+
+    const metrics = await metricsService.getMetrics();
+    expect(metrics).toMatch(
+      /anchorpoint_contract_pause_transitions_total\{[^}]*contract_id="CABC"[^}]*action="paused"[^}]*\} 1/,
+    );
+    expect(metrics).toMatch(
+      /anchorpoint_contract_pause_transitions_total\{[^}]*contract_id="CABC"[^}]*action="unpaused"[^}]*\} 1/,
+    );
+    expect(metrics).toMatch(
+      /anchorpoint_contract_paused\{[^}]*contract_id="CABC"[^}]*\} 0/,
+    );
+  });
+
+  it('keeps a partially unpaused circuit breaker marked as paused', async () => {
+    const getLatestLedger = jest.fn().mockResolvedValue({ sequence: 200 });
+    const getEvents = jest.fn().mockResolvedValue({
+      events: [
+        {
+          id: 'trip-evt',
+          contractId: 'CBREAK',
+          ledger: 101,
+          ledgerClosedAt: '2026-01-01T00:00:00Z',
+          txHash: 'trip-hash',
+          topic: ['tripped', 'All'],
+          value: ['admin', 'Governance'],
+          type: 'contract',
+        },
+        {
+          id: 'partial-unpause-evt',
+          contractId: 'CBREAK',
+          ledger: 102,
+          ledgerClosedAt: '2026-01-01T00:01:00Z',
+          txHash: 'partial-unpause-hash',
+          topic: ['unpaused', 'SwapOnly'],
+          value: 100,
+          type: 'contract',
+        },
+      ],
+    });
+
+    (rpc.Server as jest.Mock).mockImplementation(() => ({
+      getLatestLedger,
+      getEvents,
+    }));
+    (prisma.contractEvent.findFirst as jest.Mock).mockResolvedValue({ ledger: 100 });
+
+    const service = new EventIndexerService('https://example.invalid');
+    await service.indexEvents();
+
+    const metrics = await metricsService.getMetrics();
+    expect(metrics).toMatch(
+      /anchorpoint_contract_paused\{[^}]*contract_id="CBREAK"[^}]*\} 1/,
+    );
   });
 });
 

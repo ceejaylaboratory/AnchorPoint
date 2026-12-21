@@ -1,4 +1,21 @@
 groups:
+  - name: anchorpoint-contract-emergency-pause
+    interval: 15s
+    rules:
+      - alert: SorobanContractPaused
+        expr: anchorpoint_contract_paused == 1
+        labels:
+          severity: critical
+          service: anchorpoint-contracts
+          team: platform
+        annotations:
+          summary: Soroban contract {{ $labels.contract_id }} is paused
+          description: >-
+            The event indexer observed a pause transition for contract
+            {{ $labels.contract_id }}. Verify the on-chain state and follow the
+            emergency-pause runbook.
+          runbook_url: https://github.com/ceejaylaboratory/AnchorPoint/blob/main/docs/CONTRACT_EMERGENCY_PAUSE_RUNBOOK.md
+
   - name: anchorpoint-api-downtime
     interval: 30s
     rules:

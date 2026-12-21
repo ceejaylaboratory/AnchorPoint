@@ -41,6 +41,8 @@ export class MetricsService {
   private queueLagObservations: Histogram<string>;
   private sloAvailabilityRatio: Gauge<string>;
   private sloTransactionSuccessRatio: Gauge<string>;
+  private contractPauseTransitionsTotal: Counter<string>;
+  private contractPaused: Gauge<string>;
 
   constructor() {
     this.registry = new promClient.Registry();
@@ -321,7 +323,7 @@ export class MetricsService {
     });
 
     this.abuseHttpRequestsTotal = new promClient.Counter({
-      name: 'http_requests_total',
+      name: 'http_requests_by_status_class_total',
       help: 'Total number of HTTP requests by method, route, and status class',
       labelNames: ['method', 'route', 'status_class'] as const,
       registers: [this.registry],
@@ -331,6 +333,9 @@ export class MetricsService {
       name: 'webhook_rejects_total',
       help: 'Total number of rejected webhook deliveries by reason',
       labelNames: ['reason'] as const,
+      registers: [this.registry],
+    });
+
     // SLO: Queue lag (SLO-5) — age of the oldest pending job in each queue.
     this.queueLagSeconds = new promClient.Gauge({
       name: 'queue_lag_seconds',
@@ -363,6 +368,29 @@ export class MetricsService {
       labelNames: ['sep', 'asset_code', 'window'] as const,
       registers: [this.registry],
     });
+
+    this.contractPauseTransitionsTotal = new promClient.Counter({
+      name: 'anchorpoint_contract_pause_transitions_total',
+      help: 'Indexed Soroban contract pause state transitions',
+      labelNames: ['contract_id', 'action'] as const,
+      registers: [this.registry],
+    });
+
+    this.contractPaused = new promClient.Gauge({
+      name: 'anchorpoint_contract_paused',
+      help: 'Last pause state observed by the Soroban event indexer (1 paused, 0 unpaused)',
+      labelNames: ['contract_id'] as const,
+      registers: [this.registry],
+    });
+  }
+
+  /**
+   * Record an indexed Soroban contract pause-state transition.
+   */
+  recordContractPauseTransition(contractId: string, paused: boolean): void {
+    const action = paused ? 'paused' : 'unpaused';
+    this.contractPauseTransitionsTotal.inc({ contract_id: contractId, action });
+    this.contractPaused.set({ contract_id: contractId }, paused ? 1 : 0);
   }
 
   /**

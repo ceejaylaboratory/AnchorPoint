@@ -121,9 +121,9 @@ groups:
       - alert: Http4xxRateHigh
         expr: |
           (
-            sum by (service, team) (rate(http_requests_total{status_class="4xx"}[5m]))
+            sum by (service, team) (rate(http_requests_by_status_class_total{status_class="4xx"}[5m]))
             /
-            clamp_min(sum by (service, team) (rate(http_requests_total[5m])), 1e-9)
+            clamp_min(sum by (service, team) (rate(http_requests_by_status_class_total[5m])), 1e-9)
           ) > 0.10
         for: 5m
         labels:
@@ -145,9 +145,9 @@ groups:
       - alert: Http5xxRateHigh
         expr: |
           (
-            sum by (service, team) (rate(http_requests_total{status_class="5xx"}[5m]))
+            sum by (service, team) (rate(http_requests_by_status_class_total{status_class="5xx"}[5m]))
             /
-            clamp_min(sum by (service, team) (rate(http_requests_total[5m])), 1e-9)
+            clamp_min(sum by (service, team) (rate(http_requests_by_status_class_total[5m])), 1e-9)
           ) > 0.01
         for: 5m
         labels:

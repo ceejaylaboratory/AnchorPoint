@@ -10,6 +10,8 @@ This directory contains operational, security, deployment, and quality documenta
 
 ## Files
 
+- [`CONTRACT_EMERGENCY_PAUSE_RUNBOOK.md`](./CONTRACT_EMERGENCY_PAUSE_RUNBOOK.md) documents emergency pause, monitoring, escalation, and recovery procedures for Soroban contracts.
+- [`RELEASING.md`](./RELEASING.md) documents semantic versioning, changelog automation, release permissions, and the maintainer checklist.
 - [`PRODUCTION_READINESS.md`](./PRODUCTION_READINESS.md) contains the production launch checklist, environment contract, security gates, monitoring setup, and incident response procedures.
 - [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](./PRODUCTION_DEPLOYMENT_RUNBOOK.md) provides the step-by-step production deployment and rollback guide, including prerequisites, migrations, health checks, smoke tests, and Docker/Kubernetes/Terraform notes.
 - [`SLO.md`](./SLO.md) defines production service level objectives (availability, latency, transaction success, queue lag) and maps alerts to those SLOs.
