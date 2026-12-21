@@ -339,26 +339,12 @@ app.use((req: Request, res: Response, next) => {
 });
 const PORT = config.PORT;
 
-const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.PRODUCTION_CORS_ORIGINS || '';
-const allowedOrigins = configuredOrigins
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter((origin) => origin.length > 0);
-
-if (process.env.NODE_ENV === 'production' && allowedOrigins.length === 0) {
-  throw new Error('ALLOWED_ORIGINS (or PRODUCTION_CORS_ORIGINS) must be configured in production.');
-}
-
-const fallbackLocalOrigins = ['http://localhost:3000', 'http://127.0.0.1:3000'];
-const effectiveAllowedOrigins = allowedOrigins.length > 0 ? allowedOrigins : fallbackLocalOrigins;
+import { isOriginAllowed, resolveAllowedOrigins } from './config/cors';
+const effectiveAllowedOrigins = resolveAllowedOrigins();
 
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    if (effectiveAllowedOrigins.includes(origin)) {
+    if (isOriginAllowed(origin, effectiveAllowedOrigins)) {
       return callback(null, true);
     }
 
