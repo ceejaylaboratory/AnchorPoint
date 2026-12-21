@@ -1,10 +1,19 @@
 export const PATTERNS = {
   AMOUNT: /^\d+(\.\d{1,2})?$/,
   BANK_ACCOUNT: /^\d{6,20}$/,
-  STELLAR_WALLET: /^G[A-Z0-9]{55}$/,
+  STELLAR_WALLET: /^G[A-Z2-7]{55}$/,
+  STELLAR_CONTRACT: /^C[A-Z2-7]{55}$/,
+  ASSET_CODE: /^[A-Za-z0-9]{1,12}$/,
   IBAN_FORMAT: /^[A-Z]{2}\d{2}[A-Z0-9]{1,30}$/,
   EMAIL: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
 } as const;
+
+export interface AmountValidationOptions {
+  decimals?: number;
+  min?: number;
+  max?: number;
+  required?: boolean;
+}
 
 type TranslateFn = (key: string, params?: Record<string, string | number>) => string;
 
@@ -107,20 +116,71 @@ export function validateIBAN(value: string, t: TranslateFn = enTranslate): strin
   return null;
 }
 
-export function validateAmount(value: string, t: TranslateFn = enTranslate): string | null {
+export function validateAmount(
+  value: string,
+  tOrOpts: TranslateFn | AmountValidationOptions = enTranslate,
+  maybeOpts?: AmountValidationOptions,
+): string | null {
+  const t = typeof tOrOpts === 'function' ? tOrOpts : enTranslate;
+  const opts = typeof tOrOpts === 'function' ? (maybeOpts ?? {}) : tOrOpts;
+  const decimals = opts.decimals ?? 2;
+  const min = opts.min ?? 0;
+  const max = opts.max ?? 1_000_000;
   const trimmed = value.trim();
 
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return opts.required ? t('validation.required', { label: 'Amount' }) : null;
+  }
 
-  if (!PATTERNS.AMOUNT.test(trimmed)) {
-    return t('validation.amountInvalid');
+  const decimalPattern = decimals === 0 ? /^\d+$/ : new RegExp(`^\\d+(\\.\\d{1,${decimals}})?$`);
+  if (!decimalPattern.test(trimmed)) {
+    return `Enter a valid amount with up to ${decimals} decimal places.`;
   }
 
   const num = parseFloat(trimmed);
   if (num <= 0) return t('validation.amountPositive');
-  if (num > 1_000_000) return t('validation.amountMax');
+  if (min > 0 && num < min) return `Amount must be at least ${min}.`;
+  if (num > max) {
+    return max === 1_000_000 ? t('validation.amountMax') : `Amount must not exceed ${max}.`;
+  }
 
   return null;
+}
+
+export function validateAssetCode(value: string, required = false, t: TranslateFn = enTranslate): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return required ? t('validation.required', { label: 'Asset code' }) : null;
+  if (!PATTERNS.ASSET_CODE.test(trimmed)) {
+    return 'Asset code must be 1 to 12 alphanumeric characters.';
+  }
+  return null;
+}
+
+export function validateAssetForm(input: {
+  assetCode: string;
+  issuer?: string;
+  amount: string;
+  decimals?: number;
+  min?: number;
+  max?: number;
+}): { valid: boolean; errors: Partial<Record<'assetCode' | 'issuer' | 'amount', string>> } {
+  const errors: Partial<Record<'assetCode' | 'issuer' | 'amount', string>> = {};
+  const assetErr = validateAssetCode(input.assetCode, true);
+  if (assetErr) errors.assetCode = assetErr;
+  if (input.assetCode.trim().toUpperCase() !== 'XLM' && input.issuer !== undefined) {
+    const issuerErr = input.issuer.trim()
+      ? validateStellarAddress(input.issuer)
+      : enTranslate('validation.required', { label: 'Issuer address' });
+    if (issuerErr) errors.issuer = issuerErr;
+  }
+  const amountErr = validateAmount(input.amount, {
+    decimals: input.decimals ?? 7,
+    min: input.min,
+    max: input.max,
+    required: true,
+  });
+  if (amountErr) errors.amount = amountErr;
+  return { valid: Object.keys(errors).length === 0, errors };
 }
 
 export function validateBankAccount(value: string, t: TranslateFn = enTranslate): string | null {
