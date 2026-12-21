@@ -41,3 +41,15 @@ Admin User                      RateLimiter                     Storage
 ## Known Limitations and Edge Cases
 - **Initial Strike:** Rate limiting slows down a malicious actor but does not prevent the first unauthorized action. If the attacker compromises the key while timers are clear, they immediately get one "free" execution per action type before being locked out.
 - **Operator Friction:** A legitimate admin invoking an action with incorrect parameters (e.g., typos in `UpdateOracle`) will be forced to wait out the entire cooldown period before they can correct their mistake.
+
+## Batch Size Limits
+The batch executor (`src/batch`) bounds every entry point that loops over a caller-supplied list, so one invocation cannot be used to run an arbitrarily long loop:
+
+| Entry point | Limit | Over the limit |
+| --- | --- | --- |
+| `execute_batch` | `MAX_BATCH_CALLS` (50 calls) | `BatchError::InvalidBatchSize` |
+| `execute_batch_with_retry` | `MAX_BATCH_CALLS` (50 calls), each retried at most 5 times | `BatchError::InvalidBatchSize` |
+| `execute_transfers` | 50 transfers, at least 1 | panics with `batch exceeds max size of 50` / `empty batch` |
+| `estimate_batch` | `MAX_ESTIMATE_OPS` (50 operations), at least 1 | `BatchError::InvalidBatchSize` |
+
+A batch that is over the limit is rejected before any call runs and before the caller's nonce is consumed. Split larger workloads into several batches.
