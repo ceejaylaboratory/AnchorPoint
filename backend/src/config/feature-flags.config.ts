@@ -9,7 +9,7 @@ import { FeatureFlag } from '../services/feature-flag.service';
  * - rolloutPercentage: 0-100 for gradual rollout (e.g., 50 = 50% of users)
  * - targetUsers: specific users/accounts to enable the feature for
  */
-export const DEFAULT_FEATURE_FLAGS: Record<string, FeatureFlag> = {
+export const DEFAULT_FEATURE_FLAGS = {
   // SEP-6 (Deposit/Withdrawal)
   'sep6.enabled': {
     name: 'sep6.enabled',
@@ -225,4 +225,16 @@ export const DEFAULT_FEATURE_FLAGS: Record<string, FeatureFlag> = {
  */
 export function getDefaultFlagsMap(): Map<string, FeatureFlag> {
   return new Map(Object.entries(DEFAULT_FEATURE_FLAGS));
+}
+
+export type FeatureFlagKey = keyof typeof DEFAULT_FEATURE_FLAGS;
+
+export const FEATURE_FLAG_KEYS = Object.keys(DEFAULT_FEATURE_FLAGS) as FeatureFlagKey[];
+
+/**
+ * Returns the safe default enabled state for a known flag key, or false for unknown flags.
+ */
+export function getSafeDefaultFlag(flagName: string): boolean {
+  const flag = (DEFAULT_FEATURE_FLAGS as Record<string, FeatureFlag>)[flagName];
+  return flag ? flag.enabled : false;
 }
