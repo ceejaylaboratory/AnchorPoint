@@ -274,6 +274,54 @@ docs: update README with setup instructions
 - Use **functional components** with hooks.
 - Use **Tailwind CSS** for styling.
 - Follow the existing component structure in `src/components/`.
+- Lint and type checks must be clean before a PR is opened; CI runs both and
+  fails on any lint warning (`--max-warnings 0`) or TypeScript diagnostic:
+  ```bash
+  npm run lint -w dashboard
+  npm run typecheck -w dashboard
+  ```
+- Prefer fixing a warning. If one must stay, suppress it on the narrowest scope
+  with `// eslint-disable-next-line <rule>` and a comment stating why —
+  `--report-unused-disable-directives` rejects suppressions that do nothing.
+
+### UI Components (Storybook)
+
+Shared UI lives in `dashboard/src/components` and is documented as stories in
+`dashboard/src/stories/<Component>.stories.tsx`. Run the explorer locally:
+
+```bash
+npm install
+npm run storybook -w dashboard          # http://localhost:6006
+npm run build-storybook -w dashboard    # static build
+```
+
+Workflow for a UI change:
+
+1. **Reuse before creating.** Check the Storybook `Components` section first —
+   buttons, copy controls (`CopyButton`, `CopyableText`), dialogs (`Modal`),
+   tooltips (`Tooltip`, `InfoTooltip`), status pills
+   (`TransactionStatusBadge`) and form controls (`AssetDropdown`) already exist.
+   A one-off component that duplicates one of these is rejected in review.
+2. **Add a story with every state the component owns.** One story per
+   meaningful state (default, disabled/loading/locked, dense or long content),
+   plus `docs.description.component` explaining when to use it. Use `argTypes`
+   so the controls panel documents the props, and keep `render` for cases that
+   need local state — the components above are controlled.
+3. **Keep accessibility in the story.** If a component depends on focus, a live
+   region or `aria-describedby`, make the story exercise it (see
+   `Tooltip.stories.tsx` and `CopyableText.stories.tsx`) and run the a11y addon
+   panel; the suite also asserts these contracts in
+   `Modal.a11y.test.tsx` / `Tooltip.test.tsx`.
+4. **Visual regression.** Storybook is the baseline: build the static site
+   (`npm run build-storybook -w dashboard`) and compare it before and after a
+   styling change. `@chromatic-com/storybook` is already a dev dependency, so
+   `npx chromatic --project-token=$CHROMATIC_PROJECT_TOKEN` can be wired into CI
+   to post per-PR visual diffs; until a project token exists, attach screenshots
+   of the changed stories to the PR. Never accept a visual diff you cannot
+   explain.
+5. **Stories are excluded from the production bundle** (`vite build` only pulls
+   them in via Storybook), so a story may import fixtures freely — but keep
+   secrets and real accounts out of them; they are public artifacts.
 
 ### Contracts (Rust/Soroban)
 
