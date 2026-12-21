@@ -11,6 +11,7 @@ AnchorPoint is a premium, developer-first dashboard template designed for Stella
 ## Production Operations
 
 - [Service Level Objectives (SLOs)](docs/SLO.md) — availability, latency, transaction success rate, and queue lag targets, with alert-to-SLO mapping.
+- [Production Deployment Runbook](docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md) — step-by-step deploy, migrations, health checks, smoke tests, and rollback.
 - [Incident Response Runbook](docs/INCIDENT_RESPONSE_RUNBOOK.md) — severity levels, escalation paths, and communication procedures.
 
 ## Security
