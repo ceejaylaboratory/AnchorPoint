@@ -374,3 +374,8 @@ Master intuitive gameplay controls designed for both casual players and experien
 
 <!-- handsoff-issue-1662 -->
 - #1662: security(contracts): audit and prevent flash-loan price manipulation vulnerabilities in oracle feeds
+
+## API Documentation
+
+- [OpenAPI Spec](docs/openapi.json)
+- [OpenAPI Documentation Guide](docs/api-docs-guide.md) (run `npm run swagger:validate` in `backend/` to validate)
