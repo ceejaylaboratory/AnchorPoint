@@ -579,6 +579,10 @@ impl NftMetadataContract {
 
         assert!(caller == owner, "only owner can set royalty");
         assert!(percentage <= 10000, "royalty exceeds maximum");
+        assert!(
+            recipient != env.current_contract_address(),
+            "invalid fee recipient"
+        );
 
         let mut metadata: NftMetadata = env
             .storage()
@@ -587,9 +591,13 @@ impl NftMetadataContract {
             .expect("token not found");
 
         metadata.royalty_percentage = percentage;
-        metadata.royalty_recipient = recipient;
+        metadata.royalty_recipient = recipient.clone();
 
         env.storage().instance().set(&DataKey::NftMetadata(token_id), &metadata);
+        env.events().publish(
+            (symbol_short!("royalty"), token_id),
+            (percentage, recipient),
+        );
     }
 
     // ========================================================================
