@@ -87,6 +87,38 @@ export function structuredJsonFormat(): winston.Logform.Format {
       info["app"] = "backend";
     }
 
+    redactSensitiveFields(info as Record<string, unknown>);
     return info;
   })();
+}
+
+const SENSITIVE_KEY_PATTERN =
+  /^(authorization|cookie|set-cookie|x-api-key|password|secret|token|apikey|api_key|privatekey|private_key|kyc|kycdocument|kyc_document|ssn|passport|nationalid|national_id|email|phone|address)$/i;
+
+export const REDACTED_VALUE = "[REDACTED]";
+
+/**
+ * Recursively redacts sensitive headers, secrets, KYC documents, and PII fields in-place.
+ */
+export function redactSensitiveFields<T>(input: T, seen = new WeakSet<object>()): T {
+  if (input === null || typeof input !== "object") return input;
+  if (seen.has(input as object)) return input;
+  seen.add(input as object);
+
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      redactSensitiveFields(item, seen);
+    }
+    return input;
+  }
+
+  const record = input as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      record[key] = REDACTED_VALUE;
+    } else if (record[key] && typeof record[key] === "object") {
+      redactSensitiveFields(record[key], seen);
+    }
+  }
+  return input;
 }

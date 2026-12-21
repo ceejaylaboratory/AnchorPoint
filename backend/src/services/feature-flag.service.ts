@@ -18,6 +18,16 @@ export interface FeatureFlagContext {
   customAttributes?: Record<string, string | number | boolean>;
 }
 
+export interface FeatureFlagAuditEntry {
+  id: string;
+  flagName: string;
+  action: 'created' | 'updated' | 'deleted';
+  actor: string;
+  previous: FeatureFlag | null;
+  next: FeatureFlag | null;
+  timestamp: Date;
+}
+
 /**
  * FeatureFlagService manages feature flags for gradual rollout
  * Supports both Redis and in-memory storage with configuration file fallback
@@ -27,6 +37,7 @@ export class FeatureFlagService {
   private readonly REDIS_CACHE_KEY = 'feature_flags_all';
   private readonly CACHE_TTL = 300; // 5 minutes
   private inMemoryFlags: Map<string, FeatureFlag> = new Map();
+  private auditLog: FeatureFlagAuditEntry[] = [];
 
   constructor(
     private redisService?: RedisService,
@@ -147,9 +158,10 @@ export class FeatureFlagService {
   /**
    * Create or update a feature flag
    */
-  async setFlag(flagName: string, flag: FeatureFlag): Promise<void> {
+  async setFlag(flagName: string, flag: FeatureFlag, actor = 'system'): Promise<void> {
     try {
       const now = new Date();
+      const previous = this.inMemoryFlags.get(flagName) ?? null;
       const flagWithTimestamp: FeatureFlag = {
         ...flag,
         createdAt: flag.createdAt || now,
@@ -158,6 +170,7 @@ export class FeatureFlagService {
 
       // Update in-memory storage
       this.inMemoryFlags.set(flagName, flagWithTimestamp);
+      this.recordAudit(flagName, previous ? 'updated' : 'created', actor, previous, flagWithTimestamp, now);
 
       // Update Redis if available
       if (this.redisService) {
@@ -179,9 +192,11 @@ export class FeatureFlagService {
   /**
    * Delete a feature flag
    */
-  async deleteFlag(flagName: string): Promise<void> {
+  async deleteFlag(flagName: string, actor = 'system'): Promise<void> {
     try {
+      const previous = this.inMemoryFlags.get(flagName) ?? null;
       this.inMemoryFlags.delete(flagName);
+      this.recordAudit(flagName, 'deleted', actor, previous, null);
 
       if (this.redisService) {
         await this.redisService.del(`${this.REDIS_PREFIX}${flagName}`);
@@ -199,38 +214,59 @@ export class FeatureFlagService {
   /**
    * Enable a feature flag
    */
-  async enableFlag(flagName: string): Promise<void> {
+  async enableFlag(flagName: string, actor = 'system'): Promise<void> {
     const flag = await this.getFlag(flagName);
     if (flag) {
-      flag.enabled = true;
-      await this.setFlag(flagName, flag);
+      await this.setFlag(flagName, { ...flag, enabled: true }, actor);
     }
   }
 
   /**
    * Disable a feature flag
    */
-  async disableFlag(flagName: string): Promise<void> {
+  async disableFlag(flagName: string, actor = 'system'): Promise<void> {
     const flag = await this.getFlag(flagName);
     if (flag) {
-      flag.enabled = false;
-      await this.setFlag(flagName, flag);
+      await this.setFlag(flagName, { ...flag, enabled: false }, actor);
     }
   }
 
   /**
    * Update rollout percentage for gradual rollout
    */
-  async updateRolloutPercentage(flagName: string, percentage: number): Promise<void> {
+  async updateRolloutPercentage(flagName: string, percentage: number, actor = 'system'): Promise<void> {
     if (percentage < 0 || percentage > 100) {
       throw new Error('Rollout percentage must be between 0 and 100');
     }
 
     const flag = await this.getFlag(flagName);
     if (flag) {
-      flag.rolloutPercentage = percentage;
-      await this.setFlag(flagName, flag);
+      await this.setFlag(flagName, { ...flag, rolloutPercentage: percentage }, actor);
     }
+  }
+
+  getAuditLog(flagName?: string): FeatureFlagAuditEntry[] {
+    if (!flagName) return [...this.auditLog];
+    return this.auditLog.filter((entry) => entry.flagName === flagName);
+  }
+
+  private recordAudit(
+    flagName: string,
+    action: FeatureFlagAuditEntry['action'],
+    actor: string,
+    previous: FeatureFlag | null,
+    next: FeatureFlag | null,
+    timestamp = new Date(),
+  ): void {
+    this.auditLog.push({
+      id: `${flagName}:${timestamp.getTime()}:${this.auditLog.length + 1}`,
+      flagName,
+      action,
+      actor,
+      previous: previous ? { ...previous } : null,
+      next: next ? { ...next } : null,
+      timestamp,
+    });
   }
 
   /**

@@ -18,10 +18,14 @@ export function requestLogMiddleware(
 ): void {
   const startMs = Date.now();
 
-  // Attach requestId to res.locals for downstream use (Requirement 1.4)
+  // Attach correlation/request ID to response headers and res.locals (Requirement 1.4)
   const requestId =
-    (req.headers["x-request-id"] as string | undefined) ?? crypto.randomUUID();
+    (req.headers["x-request-id"] as string | undefined) ??
+    (req.headers["x-correlation-id"] as string | undefined) ??
+    crypto.randomUUID();
   res.locals["requestId"] = requestId;
+  res.setHeader("x-request-id", requestId);
+  res.setHeader("x-correlation-id", requestId);
 
   res.on("finish", () => {
     const durationMs = Date.now() - startMs;
@@ -45,12 +49,14 @@ export function requestLogMiddleware(
     // correlated with traces in Grafana (Issue #1673).
     const traceId = getTraceContext()?.traceId ?? res.locals["traceId"];
 
+    const userId = (req as Request & { user?: { id?: string } }).user?.id;
     logger.log(level, `${httpMethod} ${httpRoute} ${httpStatusCode}`, {
       // Top-level fields extracted as Loki labels by Promtail
       route: httpRoute,
       statusCode: httpStatusCode,
       requestId,
       traceId,
+      ...(userId ? { userId } : {}),
       // Additional structured context
       httpMethod,
       httpRoute,
