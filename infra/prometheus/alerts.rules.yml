@@ -2,7 +2,7 @@ groups:
   - name: api-performance-alerts
     rules:
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.02
+        expr: rate(http_requests_total{status_code=~"5.."}[5m]) > 0.02
         for: 2m
         labels:
           severity: critical

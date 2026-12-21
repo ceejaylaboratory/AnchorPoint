@@ -65,7 +65,7 @@ The backend needs only `s3:PutObject` (for generating pre-signed PUT URLs) and `
 STORAGE_PROVIDER=s3
 STORAGE_BUCKET=your-kyc-bucket
 STORAGE_REGION=us-east-1
-AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+AWS_ACCESS_KEY_ID=your-aws-access-key-id
 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
 ```
 

@@ -3,6 +3,14 @@
 Soroban contracts in this workspace (`contracts/Cargo.toml`). The root
 workspace (`Cargo.toml`, crates under `src/`) is built by the same CI workflow.
 
+## Contract test CI
+
+Pull requests that touch `contracts/**` run the dedicated **Soroban contract
+tests** job in `.github/workflows/rust.yml`. It executes `cargo test
+--workspace` with a separate Cargo cache, so failures identify a contract
+workspace crate in the Actions log. Repository administrators should require
+the **Soroban contract tests** status check in branch protection for `main`.
+
 ## CI caching
 
 `.github/workflows/rust.yml` uses [`Swatinem/rust-cache@v2`](https://github.com/Swatinem/rust-cache)

@@ -6,9 +6,6 @@ set -euo pipefail
 
 OWNER="ceejaylaboratory"
 REPO="AnchorPoint"
-TOKEN="${GITHUB_TOKEN:-}"
-API="https://api.github.com/repos/${OWNER}/${REPO}"
-AUTH_HEADER="Authorization: token ${TOKEN}"
 
 create_issue() {
   local title="$1"
@@ -26,26 +23,19 @@ create_issue() {
     --argjson labels "$label_json" \
     '{title: $title, body: $body, labels: $labels}')
 
-  local response
-  response=$(curl -s -w "\n%{http_code}" -X POST \
-    -H "$AUTH_HEADER" \
-    -H "Accept: application/vnd.github+json" \
-    -H "Content-Type: application/json" \
-    "$API/issues" \
-    -d "$payload")
-
-  local http_code
-  http_code=$(echo "$response" | tail -1)
   local body_resp
-  body_resp=$(echo "$response" | head -n -1)
-
-  if [[ "$http_code" == "201" ]]; then
+  if body_resp=$(gh api \
+    --method POST \
+    -H "Accept: application/vnd.github+json" \
+    "repos/${OWNER}/${REPO}/issues" \
+    --input - <<<"$payload" 2>&1); then
     local issue_number
     issue_number=$(echo "$body_resp" | jq -r '.number')
     echo "✅ Created issue #${issue_number}: ${title}"
   else
-    echo "❌ Failed (HTTP ${http_code}): ${title}"
-    echo "   Response: $(echo "$body_resp" | jq -r '.message // .')"
+    echo "❌ Failed to create issue: ${title}" >&2
+    echo "   Response: ${body_resp}" >&2
+    return 1
   fi
 
   # Avoid secondary rate limit (max ~10 req/min for issue creation)

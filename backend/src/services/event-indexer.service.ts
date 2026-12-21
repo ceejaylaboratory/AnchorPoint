@@ -1,6 +1,7 @@
 import prisma from '../lib/prisma';
 import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 import logger from '../utils/logger';
+import { metricsService } from './metrics.service';
 
 /** Number of ledgers processed per bulk indexing batch. */
 export const EVENT_INDEXER_BATCH_SIZE = 50;
@@ -11,6 +12,37 @@ export const WRITE_BATCH_SIZE = 100;
 export const WRITE_FLUSH_INTERVAL_MS = 500;
 
 type PendingEvent = Parameters<typeof prisma.contractEvent.createMany>[0]['data'][number];
+
+function pauseTransition(topics: unknown[]): boolean | null {
+    const names = topics
+        .map((topic) => {
+            if (typeof topic === 'string') {
+                return topic.toLowerCase().replace(/[^a-z]/g, '');
+            }
+            if (topic !== null && typeof topic === 'object') {
+                const variants = Object.keys(topic);
+                if (variants.length === 1 && ['None', 'SwapOnly', 'WithdrawOnly', 'All'].includes(variants[0])) {
+                    return variants[0].toLowerCase();
+                }
+            }
+            return null;
+        });
+
+    if (names.some((name) => name !== null && ['paused', 'pause', 'pausepool', 'brpause', 'tripped', 'voltrip'].includes(name))) {
+        return true;
+    }
+    const unpausedIndex = names.findIndex(
+        (name) => name !== null && ['unpaused', 'brunpause', 'brunpaus'].includes(name),
+    );
+    if (unpausedIndex !== -1) {
+        const targetTier = names[unpausedIndex + 1];
+        return targetTier !== undefined && targetTier !== 'none';
+    }
+    if (names.some((name) => name !== null && ['unpause', 'unpausepool', 'resumed'].includes(name))) {
+        return false;
+    }
+    return null;
+}
 
 export class EventIndexerService {
     private rpcServer: rpc.Server;
@@ -214,6 +246,11 @@ export class EventIndexerService {
                 value: JSON.stringify(value),
                 type: event.type,
             });
+
+            const paused = pauseTransition(topics);
+            if (paused !== null) {
+                metricsService.recordContractPauseTransition(event.contractId, paused);
+            }
 
             logger.debug(`Enqueued event ${event.id} (buffer size: ${this.writeBuffer.length})`);
         } catch (error) {

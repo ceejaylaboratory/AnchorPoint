@@ -10,6 +10,7 @@ This directory contains the monitoring configuration used to detect AnchorPoint 
 4. HTTP 5xx error rate spikes (`HighErrorRate`, root `alerts.yml`).
 5. Database connection pool exhaustion (`DatabaseConnectionExhausted`, root `alerts.yml`).
 6. External synthetic probes against the public SEP discovery endpoints `/.well-known/stellar.toml`, `/health` and `/api/info` (job `anchorpoint-public-endpoints`), alerting with `EndpointDown` on a non-200 response for 2 minutes and `SslCertExpiringSoon` when the served certificate expires in under 14 days.
+7. Soroban contract pause transitions indexed by the backend, with a critical alert while the latest observed state is paused.
 
 ## Alert routing
 
@@ -19,11 +20,17 @@ Warning alerts use the same PagerDuty routing key so they remain visible in the 
 
 ## Files
 
-- `prometheus-alerts.yml`: Prometheus alert rules for API downtime.
+- `prometheus-alerts.yml`: Prometheus alert rules for API downtime and contract pause state.
 - `alertmanager.yml`: PagerDuty + Slack routing and grouping policy.
 - `blackbox.yml`: Synthetic HTTP probe module (`http_2xx`, 5s timeout, TLS verification) for the `/health` endpoint and the public SEP discovery endpoints.
 - `../prometheus/alerts.rules.yml`: Performance alert rules (latency, error rate).
 - `../../alerts.yml`: Error-spike and database-pool alert rules (#1008).
+The event indexer stores raw contract events in `ContractEvent` and updates
+`anchorpoint_contract_pause_transitions_total` and
+`anchorpoint_contract_paused` when it observes pause/unpause topics. The gauge
+is the indexer's last observed state; verify the contract directly on-chain
+before acting, especially after an indexer restart or RPC lag. See the
+[contract emergency-pause runbook](../../docs/CONTRACT_EMERGENCY_PAUSE_RUNBOOK.md).
 
 ## Validating rule files
 

@@ -84,6 +84,32 @@ Dependency updates are automated with Dependabot (see `.github/dependabot.yml`).
   auth, key management, contracts, or infrastructure paths requires review by
   the owners listed in `.github/CODEOWNERS`, regardless of semver level.
 
+## Secrets and leaked credentials
+
+- Never commit credentials or paste them into issues, pull requests, chat, or
+  shell commands that may be saved in history. Use an untracked `.env` for local
+  development, GitHub Actions secrets for CI, and the approved secret manager
+  for deployed services. Keep credentials least-privileged and rotate them.
+- Repository administration scripts use the GitHub CLI authentication store.
+  Authenticate with `gh auth login` and verify with `gh auth status`; do not
+  embed a personal access token in a script or its invocation.
+- If a credential is exposed, treat it as compromised: revoke it at its
+  issuer immediately, rotate any dependent credentials, and review audit logs
+  for misuse. Then remove it from the working tree and scan both the tree and
+  incoming history. Report incidents privately using the vulnerability
+  reporting process above; do not quote the credential in a public report.
+- Removing a value or force-pushing does not revoke it or erase copies from
+  clones, forks, caches, or provider logs. Coordinate any history rewrite with
+  maintainers after revocation; use `git-filter-repo` only when needed, and
+  notify collaborators to replace affected clones. History rewriting is
+  cleanup, never incident containment.
+
+Secret scanning is enforced by `.husky/pre-commit` for staged files and by
+`.github/workflows/security-scan.yml` for the complete working tree and the
+incoming pull-request commit history. Use `npm run lint:secrets` to scan the
+current tree manually. Any confirmed false-positive exception must be narrow
+and documented in `.secretlintignore`.
+
 ## Review requirements for security-sensitive paths
 
 Paths covering authentication, key management, smart contracts, and

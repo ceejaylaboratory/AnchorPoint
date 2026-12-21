@@ -37,7 +37,7 @@ Where `server_error_requests` counts responses with status 500–599 and request
 
 **Error budget.** 0.1% of requests, equivalent to approximately 43 minutes of full outage per 30 days.
 
-**Measurement.** Computed from gateway access logs and the API metrics pipeline (`http_requests_total` by status class). Evaluated continuously; the rolling window is recomputed every 5 minutes.
+**Measurement.** Computed from gateway access logs and the API metrics pipeline (`http_requests_by_status_class_total` by status class). Evaluated continuously; the rolling window is recomputed every 5 minutes.
 
 **Exclusions.** Planned maintenance announced at least 48 hours in advance and performed within a declared maintenance window does not count against the budget. Dependency outages that are fully mitigated by graceful degradation (e.g., cached responses) do not count as unavailability.
 
