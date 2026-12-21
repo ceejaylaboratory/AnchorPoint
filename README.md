@@ -16,6 +16,7 @@ AnchorPoint is a premium, developer-first dashboard template designed for Stella
 
 ## Security
 
+- [Contract Threat Model](docs/contract-threat-model.md) — assets, actors, trust boundaries and attacks for the Soroban contracts, mitigations for the high-risk ones, and the review checklist used in contract PRs.
 - [Key Management](docs/KEY_MANAGEMENT.md) — Stellar key types (signing, distribution, admin, contract admin), storage, access control, and rotation drills.
 - [KYC Encryption](docs/KYC_ENCRYPTION.md) — how customer PII is encrypted at rest and in transit.
 

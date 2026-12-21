@@ -381,6 +381,36 @@ Copy this into your PR description (the PR template includes it):
 - [ ] Code owner review requested for security-sensitive paths (auth, key
       management, contracts, infra)
 
+## Repository Hygiene
+
+Only source, configuration and intentional fixtures belong in git. Keep these
+out of commits:
+
+- **Build output**: `target/`, `dist/`, `build/`, `*.wasm`, `*.tsbuildinfo`.
+- **Generated test output**: Soroban `test_snapshots/`, coverage reports
+  (`coverage/`, `lcov.info`, `.nyc_output/`), JUnit XML, `mutants.out/`,
+  `*.snap.new`. The dashboard's `__snapshots__/*.snap` files are deliberate
+  snapshot-test fixtures and stay committed; update them on purpose with
+  `npx vitest -u`.
+- **Local state**: `.env` files (only `.env.example` is committed), SQLite
+  databases such as `backend/prisma/dev.db`, logs, and outputs such as
+  `deployed-contracts.json`.
+- **Editor and tool junk**: `.vscode/` settings, `.idea/`, `.DS_Store`, swap
+  and backup files (`*.sw?`, `*~`, `*.bak`, `*.orig`), and AI-assistant folders
+  (`.kiro/`, `.kilo/`, `.freebuff/`, `.codex/`).
+
+`.gitignore` covers all of these. Before pushing, run:
+
+```bash
+./scripts/check-repo-hygiene.sh
+```
+
+It fails when a tracked file matches `.gitignore`, looks like generated output,
+or is larger than 1 MiB (`MAX_FILE_KB` changes the limit). The **Repo Hygiene**
+workflow runs the same check on every pull request. If it flags a file you
+committed by mistake, untrack it with `git rm --cached <path>`. If a large file
+really is needed, explain why in the pull request.
+
 ## Dependency Update Policy
 
 Dependency updates are automated with Dependabot (`.github/dependabot.yml`) to

@@ -46,3 +46,15 @@ disclosure process described in `SECURITY.md`.
 - [ ] This PR does not contain security-sensitive changes
 - [ ] This PR contains security-sensitive changes and requires CODEOWNERS review
 - [ ] Any vulnerability handling follows the private disclosure process in `SECURITY.md`
+
+## Contract Security Checklist
+
+<!--
+Required for PRs that change contract code (`src/*` or `contracts/*`). Work
+through the review checklist in `docs/contract-threat-model.md` (authorization,
+oracles, upgrades, re-entrancy, arithmetic, denial of service) and copy the
+sections that apply below. Delete this section if no contract code changed.
+-->
+
+- [ ] I reviewed this change against `docs/contract-threat-model.md` and its checklist
+- [ ] New or changed entry points are mapped to the assets and attacks they touch
