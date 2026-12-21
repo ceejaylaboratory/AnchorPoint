@@ -44,6 +44,14 @@ export const options = {
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:3002';
 const TEST_ACCOUNT = __ENV.STELLAR_ACCOUNT || 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K';
+const AUTH_TOKEN = __ENV.AUTH_TOKEN || '';
+
+const authHeaders = () => ({
+  headers: {
+    'Content-Type': 'application/json',
+    ...(AUTH_TOKEN ? { Authorization: `Bearer ${AUTH_TOKEN}` } : {}),
+  },
+});
 
 export default function () {
   // 1. SEP-10 Authentication Challenge Endpoint
@@ -97,6 +105,40 @@ export default function () {
     });
 
     errorRate.add(!feeSuccess);
+
+    const params = authHeaders();
+
+    const quoteRes = http.get(`${BASE_URL}/sep38/price?sell_asset=iso4217:USD&buy_asset=stellar:USDC&sell_amount=100`, params);
+    const quoteSuccess = check(quoteRes, {
+      'SEP-38 quote status is valid': (r) => [200, 400, 401, 404].includes(r.status),
+    });
+    errorRate.add(!quoteSuccess);
+
+    const depositRes = http.post(
+      `${BASE_URL}/sep24/transactions/deposit/interactive`,
+      JSON.stringify({ asset_code: 'USDC', account: TEST_ACCOUNT }),
+      params,
+    );
+    const depositSuccess = check(depositRes, {
+      'SEP-24 deposit status is valid': (r) => [200, 400, 401, 429].includes(r.status),
+    });
+    errorRate.add(!depositSuccess);
+
+    const withdrawRes = http.post(
+      `${BASE_URL}/sep24/transactions/withdraw/interactive`,
+      JSON.stringify({ asset_code: 'USDC', account: TEST_ACCOUNT }),
+      params,
+    );
+    const withdrawSuccess = check(withdrawRes, {
+      'SEP-24 withdraw status is valid': (r) => [200, 400, 401, 429].includes(r.status),
+    });
+    errorRate.add(!withdrawSuccess);
+
+    const txListRes = http.get(`${BASE_URL}/sep24/transactions?asset_code=USDC`, params);
+    const txListSuccess = check(txListRes, {
+      'SEP-24 transaction list status is valid': (r) => [200, 401, 429].includes(r.status),
+    });
+    errorRate.add(!txListSuccess);
   });
 
   sleep(0.2);
