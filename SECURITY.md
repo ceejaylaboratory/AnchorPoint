@@ -34,7 +34,9 @@ publish an advisory after a patch is available.
 
 ## Automated vulnerability scanning
 
-CI runs two gates on every pull request:
+CI runs automated SAST, dependency, container, and secret gates on pull requests
+and `main` (see [docs/security/CI_SECURITY_TRIAGE.md](docs/security/CI_SECURITY_TRIAGE.md)
+for the complete gate matrix, ownership, and triage SLAs):
 
 - **`npm audit --audit-level=high`** in the `audit` jobs of
   `backend.yml` and `dashboard.yml` fails the build when a dependency has a

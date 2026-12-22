@@ -1,14 +1,17 @@
-name: Secret Scanning
+name: Secret & Dependency Security Scan
 
-# CI gate for credential leaks (#1666). The local pre-commit hook (#1256) can be
-# skipped with SKIP_SECRETLINT=1 or by not installing hooks at all, so every
-# pull request is scanned again here and the check fails on any finding.
+# CI gate for credential leaks (#1666) and root npm workspace advisories (#1823).
+# Runs on both pull requests and pushes to main so findings are caught before merge
+# and continuously verified on the default branch.
 #
-# False positives are overridden only by an explicit entry in .secretlintignore,
-# which secretlint reads by default.
+# False positives for secretlint are overridden only by an explicit entry in
+# .secretlintignore.
 
 on:
   pull_request:
+    branches:
+      - main
+  push:
     branches:
       - main
 
@@ -32,26 +35,51 @@ jobs:
       - name: List changed files
         id: changed
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
         run: |
-          git diff --name-only --diff-filter=ACMR "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
-          count=$(wc -l < "$RUNNER_TEMP/changed-files.txt")
+          set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          OUT_FILE="$RUNNER_TEMP/changed-files.nul"
+          : > "$OUT_FILE"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git diff -z --name-only --diff-filter=ACMR "$PR_BASE...$PR_HEAD" > "$OUT_FILE"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            git diff -z --name-only --diff-filter=ACMR "$PUSH_BEFORE..$PUSH_HEAD" > "$OUT_FILE"
+          else
+            # Initial push or force-push where previous commit is unavailable: scan HEAD tree.
+            git ls-files -z > "$OUT_FILE"
+          fi
+
+          # Filter to existing regular files only (handles spaces and deleted files safely).
+          FILTERED="$RUNNER_TEMP/changed-files-existing.nul"
+          : > "$FILTERED"
+          count=0
+          while IFS= read -r -d '' file; do
+            if [ -f "$file" ]; then
+              printf '%s\0' "$file" >> "$FILTERED"
+              count=$((count + 1))
+            fi
+          done < "$OUT_FILE"
+
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "Changed files to scan: $count"
 
-      # Same secretlint version and config as the pre-commit hook and
-      # `npm run lint:secrets`.
+      # Same secretlint version and config as the pre-commit hook and `npm run lint:secrets`.
       - name: Run secretlint
         if: steps.changed.outputs.count != '0'
         run: |
-          tr '\n' '\0' < "$RUNNER_TEMP/changed-files.txt" | xargs -0 npx --yes \
+          xargs -0 npx --yes \
             --package secretlint@8 \
             --package @secretlint/secretlint-rule-preset-recommend@8 \
             secretlint \
             --config .secretlintrc.json \
             --secretlintignore .secretlintignore \
-            --no-color
+            --no-color < "$RUNNER_TEMP/changed-files-existing.nul"
 
   trufflehog:
     name: trufflehog (commit history)
@@ -62,14 +90,106 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Scans every commit in the PR range, not just the final tree, so a key
-      # added in one commit and removed in a later one is still caught.
-      # The action runs with --fail, so any finding fails the job. Verified and
-      # unknown results are reported: a key that cannot be checked is still
-      # treated as a leak.
+      - name: Determine scan range
+        id: range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
+        run: |
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "base=$PR_BASE" >> "$GITHUB_OUTPUT"
+            echo "head=$PR_HEAD" >> "$GITHUB_OUTPUT"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            echo "base=$PUSH_BEFORE" >> "$GITHUB_OUTPUT"
+            echo "head=$PUSH_HEAD" >> "$GITHUB_OUTPUT"
+          else
+            echo "base=" >> "$GITHUB_OUTPUT"
+            echo "head=$PUSH_HEAD" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Scans every commit in range so a key added and later removed is still caught.
       - name: Run trufflehog
         uses: trufflesecurity/trufflehog@d232362a64a09a9e7d58267b8f5acef00ae90e23 # v3.100.0
         with:
-          base: ${{ github.event.pull_request.base.sha }}
-          head: ${{ github.event.pull_request.head.sha }}
+          base: ${{ steps.range.outputs.base }}
+          head: ${{ steps.range.outputs.head }}
           extra_args: --results=verified,unknown
+
+  npm-workspace-audit:
+    name: npm audit (root workspace HIGH/CRITICAL)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Run root workspace npm audit (HIGH/CRITICAL)
+        run: |
+          set -uo pipefail
+          set +e
+          npm audit --audit-level=high --json > npm-audit.json
+          audit_rc=$?
+          set -e
+          if [ ! -s npm-audit.json ]; then
+            echo "::error::npm audit failed to produce JSON output (exit code $audit_rc)."
+            exit 2
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          try:
+              data = json.loads(Path("npm-audit.json").read_text(encoding="utf-8"))
+          except Exception as exc:
+              print(f"::error::npm audit produced invalid JSON: {exc}", file=sys.stderr)
+              sys.exit(2)
+          if not isinstance(data, dict) or "error" in data:
+              err = data.get("error") if isinstance(data, dict) else "non-object JSON"
+              print(f"::error::npm audit failed due to registry/network/tool error: {err}", file=sys.stderr)
+              sys.exit(2)
+          meta = (data.get("metadata") or {}).get("vulnerabilities")
+          vulns = data.get("vulnerabilities")
+          if not isinstance(meta, dict) or not isinstance(vulns, dict):
+              print("::error::npm audit JSON is incomplete (missing metadata.vulnerabilities or vulnerabilities).", file=sys.stderr)
+              sys.exit(2)
+          high = int(meta.get("high", 0))
+          crit = int(meta.get("critical", 0))
+          mod = int(meta.get("moderate", 0))
+          low = int(meta.get("low", 0))
+          lines = [
+              "### Root Workspace Dependency Audit (`npm audit --audit-level=high`)",
+              "",
+              f"- **Critical:** {crit}",
+              f"- **High:** {high}",
+              f"- **Moderate:** {mod}",
+              f"- **Low:** {low}",
+              "",
+          ]
+          hc = [(k, v) for k, v in vulns.items() if isinstance(v, dict) and str(v.get("severity", "")).lower() in ("high", "critical")]
+          if hc:
+              lines.append("| Package | Severity | Fix Available |")
+              lines.append("| --- | --- | --- |")
+              for name, info in sorted(hc):
+                  lines.append(f"| `{name}` | **{info.get('severity')}** | `{info.get('fixAvailable')}` |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write("\n".join(lines) + "\n\n")
+          PY
+          if [ "$audit_rc" -ne 0 ]; then
+            echo "::error::npm audit found HIGH or CRITICAL vulnerabilities in the workspace (see step summary and npm-audit.json artifact)."
+            exit 1
+          fi
+
+      - name: Upload npm audit artifact
+        if: always() && hashFiles('npm-audit.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-workspace-audit-report
+          path: npm-audit.json
+          retention-days: 14

@@ -55,7 +55,7 @@ jobs:
   # Pull requests only prove the images still build for both architectures.
   # Nothing is pushed, so a fork PR cannot publish to the package registry.
   verify:
-    name: Verify ${{ matrix.image.name }} (${{ matrix.platform }})
+    name: Verify ${{ matrix.image }} (${{ matrix.platform }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -69,20 +69,28 @@ jobs:
             context: ./backend
             dockerfile: backend/Dockerfile
             platform: linux/amd64
+            platform_slug: amd64
           - image: backend
             context: ./backend
             dockerfile: backend/Dockerfile
             platform: linux/arm64
+            platform_slug: arm64
           - image: dashboard
             context: .
             dockerfile: dashboard/Dockerfile
             platform: linux/amd64
+            platform_slug: amd64
           - image: dashboard
             context: .
             dockerfile: dashboard/Dockerfile
             platform: linux/arm64
+            platform_slug: arm64
     steps:
       - uses: actions/checkout@v4
+
+      - name: Compute lowercase image owner
+        id: meta
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -100,29 +108,38 @@ jobs:
           # deferred to the registry by the cache-only path.
           load: true
           push: false
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.platform }}
+          tags: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform_slug }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.platform_slug }}
 
       - name: Scan ${{ matrix.image }} image for HIGH/CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
+          image-ref: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
           format: 'sarif'
-          output: 'trivy-${{ matrix.image }}-${{ matrix.platform }}.sarif'
+          output: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif'
           severity: 'HIGH,CRITICAL'
           exit-code: '1'
 
-      - name: Upload Trivy SARIF report
-        if: always()
+      - name: Upload Trivy SARIF artifact
+        if: always() && hashFiles(format('trivy-{0}-{1}.sarif', matrix.image, matrix.platform_slug)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.image }}-${{ matrix.platform_slug }}-sarif
+          path: trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif
+          retention-days: 14
+
+      - name: Upload Trivy SARIF report to Code Scanning
+        if: always() && hashFiles(format('trivy-{0}-{1}.sarif', matrix.image, matrix.platform_slug)) != '' && github.event.pull_request.head.repo.full_name == github.repository
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: 'trivy-${{ matrix.image }}-${{ matrix.platform }}.sarif'
+          sarif_file: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif'
+          category: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}'
 
   # Main / tag / manual pushes produce a single multi-arch manifest list, so
   # `:main` and the release tag each resolve to the right image on any host.
   publish:
-    name: Publish ${{ matrix.image }} (${{ matrix.platform }})
+    name: Publish ${{ matrix.image }} (amd64 + arm64)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -142,6 +159,10 @@ jobs:
             dockerfile: dashboard/Dockerfile
     steps:
       - uses: actions/checkout@v4
+
+      - name: Compute lowercase image owner
+        id: meta
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space
         # The emulated arm64 build plus the buildx cache regularly exhausts the
@@ -171,8 +192,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:latest
+            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:latest
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
           provenance: mode=max
@@ -181,7 +202,7 @@ jobs:
       - name: Verify the published manifest lists both architectures
         run: |
           set -euo pipefail
-          image="${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}"
+          image="${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}"
           # A manifest list that is missing an arm64 entry would fail at
           # deploy time on Graviton, so assert both platforms are present
           # before the job is called green.
@@ -193,11 +214,19 @@ jobs:
       - name: Scan published ${{ matrix.image }} image for HIGH/CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
+          image-ref: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
           format: 'sarif'
           output: 'trivy-${{ matrix.image }}.sarif'
           severity: 'HIGH,CRITICAL'
           exit-code: '1'
+
+      - name: Upload Trivy SARIF artifact
+        if: always() && hashFiles(format('trivy-{0}.sarif', matrix.image)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.image }}-publish-sarif
+          path: trivy-${{ matrix.image }}.sarif
+          retention-days: 14
 
       - name: Upload Trivy SARIF report
         if: always()
