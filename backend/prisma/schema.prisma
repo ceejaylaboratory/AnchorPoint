@@ -282,6 +282,7 @@ model KycCustomer {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
+  documents   KycDocument[]
 
   @@index([provider, providerRef])
   @@index([userId])
@@ -584,5 +585,4 @@ model EncryptionKey {
   @@index([status])
   @@index([provider])
   @@index([createdAt])
-}
 }
