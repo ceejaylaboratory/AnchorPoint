@@ -585,4 +585,3 @@ model EncryptionKey {
   @@index([provider])
   @@index([createdAt])
 }
-}

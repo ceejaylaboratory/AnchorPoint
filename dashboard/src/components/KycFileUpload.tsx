@@ -132,7 +132,6 @@ export interface KycFileUploadProps {
    */
   uploadHandler?: (file: File) => Promise<{ uploadId: string; signedUrl?: string }>;
 }
-=======
 
 const defaultUploadFile = (
   file: File,
