@@ -33,10 +33,20 @@ jobs:
         run: npm install --ignore-scripts --no-audit
 
       - name: Run npm audit
-        run: npm audit --audit-level=high
+        id: npm_audit
         working-directory: dashboard
+        run: |
+          set +e
+          npm audit --audit-level=high
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::npm audit found HIGH or CRITICAL vulnerabilities in dashboard dependencies (exit $rc)."
+          fi
 
       - name: Run Trivy filesystem scan
+        id: trivy
+        continue-on-error: true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: 'fs'
@@ -46,11 +56,35 @@ jobs:
           severity: 'HIGH,CRITICAL'
           exit-code: '1'
 
+      - name: Upload Trivy SARIF artifact
+        if: always() && hashFiles('trivy-dashboard.sarif') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-dashboard-fs-sarif
+          path: trivy-dashboard.sarif
+          retention-days: 14
+
       - name: Upload SARIF report
-        if: always()
+        if: >-
+          always() &&
+          hashFiles('trivy-dashboard.sarif') != '' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: 'trivy-dashboard.sarif'
+          category: 'trivy-dashboard-fs'
+
+      - name: Enforce dependency audit gate
+        if: always()
+        run: |
+          if [ "${{ steps.npm_audit.outputs.exit_code }}" != "0" ]; then
+            echo "::error::Failing audit job because npm audit reported HIGH/CRITICAL vulnerabilities or failed (exit ${{ steps.npm_audit.outputs.exit_code }})."
+            exit 1
+          fi
+          if [ "${{ steps.trivy.outcome }}" != "success" ]; then
+            echo "::error::Failing audit job because Trivy filesystem scan reported HIGH/CRITICAL vulnerabilities or failed (outcome: ${{ steps.trivy.outcome }})."
+            exit 1
+          fi
 
   lint-and-build:
     name: Lint and Build
