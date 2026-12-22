@@ -29,10 +29,13 @@ jobs:
         project:
           - name: backend
             path: backend
+            workspace: true
           - name: dashboard
             path: dashboard
+            workspace: true
           - name: mock-server
             path: tools/mock-server
+            workspace: false
 
     steps:
       - name: Checkout
@@ -48,23 +51,18 @@ jobs:
         uses: github/codeql-action/init@v3
         with:
           languages: javascript-typescript
-          # Use the security-and-quality suite for broader coverage.
-          # Switch to 'security-extended' to reduce noise on large PRs.
           queries: security-and-quality
-          # Restrict analysis to the specific sub-project directory
           config: |
             paths:
               - ${{ matrix.project.path }}
 
-      - name: Install dependencies — ${{ matrix.project.name }}
-        run: npm install
-        working-directory: ${{ matrix.project.path }}
-
-      # CodeQL for JS/TS does not require an explicit build step, but running
-      # a TypeScript compilation surfaces type errors that CodeQL can use.
-      - name: Build (type-check) — ${{ matrix.project.name }}
-        run: npx tsc --noEmit 2>/dev/null || true
-        working-directory: ${{ matrix.project.path }}
+      - name: Install locked dependencies — ${{ matrix.project.name }}
+        run: |
+          if [ "${{ matrix.project.workspace }}" = "true" ]; then
+            npm ci -w "${{ matrix.project.name }}" --ignore-scripts --no-audit --no-fund
+          else
+            npm ci --ignore-scripts --no-audit --no-fund --prefix "${{ matrix.project.path }}"
+          fi
 
       - name: Perform CodeQL Analysis — ${{ matrix.project.name }}
         uses: github/codeql-action/analyze@v3
@@ -91,7 +89,7 @@ jobs:
           category: /language:actions
 
   analyze-rust:
-    name: Analyze Rust (security audit)
+    name: Analyze Rust (cargo-audit)
     runs-on: ubuntu-latest
 
     steps:
@@ -103,26 +101,58 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # cargo-audit maps Rust advisories to SARIF format so they appear in
-      # the GitHub Security tab alongside CodeQL findings.
-      - name: Install cargo-audit with SARIF support
-        run: cargo install cargo-audit --features sarif --locked
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.21.0
 
-      - name: Run cargo-audit (SARIF output)
-        run: cargo audit --json 2>/dev/null | cargo audit --file Cargo.lock -f sarif > audit.sarif || cargo audit --file Cargo.lock 2>&1; echo '{"runs":[]}' > audit.sarif
-        continue-on-error: true
-
-      - name: Generate SARIF for Rust advisories
+      - name: Ensure Cargo.lock exists for audit
         run: |
-          # Emit a minimal valid SARIF if cargo-audit SARIF is unavailable
-          if ! command -v cargo-audit &>/dev/null || ! cargo audit --file Cargo.lock -f sarif > rust-audit.sarif 2>/dev/null; then
-            echo '{"version":"2.1.0","$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json","runs":[]}' > rust-audit.sarif
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
           fi
-        continue-on-error: true
 
-      - name: Upload Rust audit SARIF
+      - name: Run cargo-audit and convert to authentic SARIF
+        id: rust_audit
+        run: |
+          set -uo pipefail
+          set +e
+          cargo audit --file Cargo.lock --json > rust-audit.json
+          audit_rc=$?
+          if [ ! -s rust-audit.json ]; then
+            echo "::error::cargo-audit failed to produce JSON output (exit code $audit_rc)."
+            exit 2
+          fi
+          python3 scripts/cargo-audit-to-sarif.py \
+            --input rust-audit.json \
+            --output rust-audit.sarif \
+            --summary "$GITHUB_STEP_SUMMARY"
+          conv_rc=$?
+          set -e
+          echo "audit_rc=$audit_rc" >> "$GITHUB_OUTPUT"
+          echo "conv_rc=$conv_rc" >> "$GITHUB_OUTPUT"
+          if [ "$conv_rc" -eq 2 ]; then
+            echo "::error::cargo-audit JSON output was invalid or incomplete."
+            exit 2
+          fi
+          if [ "$conv_rc" -ne 0 ] || [ "$audit_rc" -ne 0 ]; then
+            echo "::error::cargo-audit detected security advisories (see summary and SARIF report)."
+            exit 1
+          fi
+
+      - name: Upload Rust audit artifacts
+        if: always() && hashFiles('rust-audit.sarif') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-audit-report
+          path: |
+            rust-audit.json
+            rust-audit.sarif
+          retention-days: 14
+
+      - name: Upload Rust audit SARIF to Code Scanning
+        if: always() && hashFiles('rust-audit.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: rust-audit.sarif
           category: rust-audit
-        continue-on-error: true

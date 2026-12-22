@@ -25,6 +25,11 @@ on:
       - 'package-lock.json'
       - 'docker-compose.yml'
       - '.github/workflows/docker.yml'
+      - 'backend/**'
+      - 'dashboard/**'
+      - '.dockerignore'
+      - 'tools/validate-env.js'
+      - 'scripts/verify-oci-manifest.py'
   pull_request:
     branches: [main]
     paths:
@@ -37,6 +42,11 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/docker.yml'
+      - 'backend/**'
+      - 'dashboard/**'
+      - '.dockerignore'
+      - 'tools/validate-env.js'
+      - 'scripts/verify-oci-manifest.py'
   # Lets a maintainer (re)build a manifest list for an existing ref without
   # waiting for a matching push.
   workflow_dispatch:
@@ -52,10 +62,10 @@ env:
   IMAGE_OWNER: ${{ github.repository_owner }}
 
 jobs:
-  # Pull requests only prove the images still build for both architectures.
+  # Pull requests only prove the images still build and pass Trivy for both architectures.
   # Nothing is pushed, so a fork PR cannot publish to the package registry.
   verify:
-    name: Verify ${{ matrix.image.name }} (${{ matrix.platform }})
+    name: Verify ${{ matrix.image }} (${{ matrix.platform }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -69,20 +79,28 @@ jobs:
             context: ./backend
             dockerfile: backend/Dockerfile
             platform: linux/amd64
+            platform_slug: amd64
           - image: backend
             context: ./backend
             dockerfile: backend/Dockerfile
             platform: linux/arm64
+            platform_slug: arm64
           - image: dashboard
             context: .
             dockerfile: dashboard/Dockerfile
             platform: linux/amd64
+            platform_slug: amd64
           - image: dashboard
             context: .
             dockerfile: dashboard/Dockerfile
             platform: linux/arm64
+            platform_slug: arm64
     steps:
       - uses: actions/checkout@v4
+
+      - name: Compute lowercase image owner
+        id: meta
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -100,29 +118,41 @@ jobs:
           # deferred to the registry by the cache-only path.
           load: true
           push: false
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.platform }}
+          tags: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform_slug }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.platform_slug }}
 
       - name: Scan ${{ matrix.image }} image for HIGH/CRITICAL vulnerabilities
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
+          version: 'v0.77.0'
+          image-ref: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
           format: 'sarif'
-          output: 'trivy-${{ matrix.image }}-${{ matrix.platform }}.sarif'
+          output: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif'
           severity: 'HIGH,CRITICAL'
+          limit-severities-for-sarif: true
           exit-code: '1'
 
-      - name: Upload Trivy SARIF report
-        if: always()
+      - name: Upload Trivy SARIF artifact
+        if: always() && hashFiles(format('trivy-{0}-{1}.sarif', matrix.image, matrix.platform_slug)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.image }}-${{ matrix.platform_slug }}-sarif
+          path: trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif
+          retention-days: 14
+
+      - name: Upload Trivy SARIF report to Code Scanning
+        if: always() && hashFiles(format('trivy-{0}-{1}.sarif', matrix.image, matrix.platform_slug)) != '' && github.event.pull_request.head.repo.full_name == github.repository
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: 'trivy-${{ matrix.image }}-${{ matrix.platform }}.sarif'
+          sarif_file: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif'
+          category: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}'
 
-  # Main / tag / manual pushes produce a single multi-arch manifest list, so
-  # `:main` and the release tag each resolve to the right image on any host.
+  # Main / tag / manual pushes build ONE multi-arch OCI layout locally, scan BOTH
+  # architectures with Trivy BEFORE pushing, and promote that exact scanned OCI
+  # index by cryptographic digest via ORAS (zero rebuild, zero TOCTOU divergence).
   publish:
-    name: Publish ${{ matrix.image }} (${{ matrix.platform }})
+    name: Publish ${{ matrix.image }} (amd64 + arm64)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -143,6 +173,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compute lowercase image owner
+        id: meta
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Free disk space
         # The emulated arm64 build plus the buildx cache regularly exhausts the
         # 14 GB runner disk before npm ci finishes.
@@ -156,6 +190,115 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      # --- Single multi-arch build to local OCI layout (never rebuilt after scan) ---
+      - name: Build ${{ matrix.image }} (amd64 + arm64) once into local OCI layout
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=/tmp/${{ matrix.image }}-oci,tar=false
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Extract and verify local OCI index digest and platforms
+        id: oci
+        run: |
+          set -euo pipefail
+          INDEX_DIGEST=$(python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+          idx = json.loads(Path("/tmp/${{ matrix.image }}-oci/index.json").read_text(encoding="utf-8"))
+          manifests = idx.get("manifests") or []
+          if not manifests or not str(manifests[0].get("digest", "")).startswith("sha256:"):
+              sys.exit("Invalid local OCI index.json: missing top-level digest")
+          print(manifests[0]["digest"])
+          PY
+          )
+          echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"
+          HEX="${INDEX_DIGEST#sha256:}"
+          echo "Local OCI index digest: $INDEX_DIGEST"
+          python3 scripts/verify-oci-manifest.py \
+            --input "/tmp/${{ matrix.image }}-oci/blobs/sha256/$HEX" \
+            --require linux/amd64 \
+            --require linux/arm64
+
+      # --- Pre-promotion security validation against the exact local OCI layout ---
+      - name: Scan ${{ matrix.image }} (linux/amd64) in local OCI layout
+        id: trivy_amd64
+        continue-on-error: true
+        env:
+          TRIVY_PLATFORM: linux/amd64
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: 'v0.77.0'
+          scan-type: 'image'
+          input: /tmp/${{ matrix.image }}-oci
+          format: 'sarif'
+          output: 'trivy-${{ matrix.image }}-amd64.sarif'
+          severity: 'HIGH,CRITICAL'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Scan ${{ matrix.image }} (linux/arm64) in local OCI layout
+        id: trivy_arm64
+        continue-on-error: true
+        env:
+          TRIVY_PLATFORM: linux/arm64
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: 'v0.77.0'
+          scan-type: 'image'
+          input: /tmp/${{ matrix.image }}-oci
+          format: 'sarif'
+          output: 'trivy-${{ matrix.image }}-arm64.sarif'
+          severity: 'HIGH,CRITICAL'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Upload Trivy SARIF artifacts (amd64 & arm64)
+        if: always() && (hashFiles(format('trivy-{0}-amd64.sarif', matrix.image)) != '' || hashFiles(format('trivy-{0}-arm64.sarif', matrix.image)) != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.image }}-publish-sarif
+          path: |
+            trivy-${{ matrix.image }}-amd64.sarif
+            trivy-${{ matrix.image }}-arm64.sarif
+          retention-days: 14
+
+      - name: Upload Trivy SARIF report (amd64) to Code Scanning
+        if: always() && hashFiles(format('trivy-{0}-amd64.sarif', matrix.image)) != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-${{ matrix.image }}-amd64.sarif'
+          category: 'trivy-${{ matrix.image }}-amd64'
+
+      - name: Upload Trivy SARIF report (arm64) to Code Scanning
+        if: always() && hashFiles(format('trivy-{0}-arm64.sarif', matrix.image)) != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-${{ matrix.image }}-arm64.sarif'
+          category: 'trivy-${{ matrix.image }}-arm64'
+
+      - name: Enforce pre-promotion security gate (both architectures)
+        run: |
+          set -euo pipefail
+          if [ ! -s "trivy-${{ matrix.image }}-amd64.sarif" ] || [ ! -s "trivy-${{ matrix.image }}-arm64.sarif" ]; then
+            echo "::error::Missing Trivy SARIF report for one or both architectures; refusing to promote ${{ matrix.image }}."
+            exit 2
+          fi
+          if [ "${{ steps.trivy_amd64.outcome }}" != "success" ] || [ "${{ steps.trivy_arm64.outcome }}" != "success" ]; then
+            echo "::error::Pre-promotion Trivy scan failed (amd64=${{ steps.trivy_amd64.outcome }}, arm64=${{ steps.trivy_arm64.outcome }}); refusing to promote OCI index ${{ steps.oci.outputs.digest }}."
+            exit 1
+          fi
+
+      # --- Zero-rebuild promotion of the exact scanned OCI index digest ---
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -163,44 +306,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.image }} (amd64 + arm64)
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:latest
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
-          provenance: mode=max
-          sbom: true
-
-      - name: Verify the published manifest lists both architectures
+      - name: Promote exact scanned ${{ matrix.image }} OCI index (amd64 + arm64) without rebuilding
         run: |
           set -euo pipefail
-          image="${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}"
-          # A manifest list that is missing an arm64 entry would fail at
-          # deploy time on Graviton, so assert both platforms are present
-          # before the job is called green.
-          manifest=$(docker buildx imagetools inspect --raw "$image")
-          echo "$manifest" | grep -q 'linux/amd64'
-          echo "$manifest" | grep -q 'linux/arm64'
-          docker buildx imagetools inspect "$image"
+          IMAGE="${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}"
+          DIGEST="${{ steps.oci.outputs.digest }}"
+          oras cp --from-oci-layout "/tmp/${{ matrix.image }}-oci@${DIGEST}" "${IMAGE}:${{ github.sha }}"
+          oras tag "${IMAGE}@${DIGEST}" latest
 
-      - name: Scan published ${{ matrix.image }} image for HIGH/CRITICAL vulnerabilities
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ github.sha }}
-          format: 'sarif'
-          output: 'trivy-${{ matrix.image }}.sarif'
-          severity: 'HIGH,CRITICAL'
-          exit-code: '1'
+      - name: Verify published OCI digest parity and both architectures
+        run: |
+          set -euo pipefail
+          IMAGE="${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}"
+          LOCAL_DIGEST="${{ steps.oci.outputs.digest }}"
+          SHA_DIGEST=$(oras resolve "${IMAGE}:${{ github.sha }}")
+          LATEST_DIGEST=$(oras resolve "${IMAGE}:latest")
+          test "$LOCAL_DIGEST" = "$SHA_DIGEST"
+          test "$LOCAL_DIGEST" = "$LATEST_DIGEST"
+          oras manifest fetch "${IMAGE}:${{ github.sha }}" | python3 scripts/verify-oci-manifest.py \
+            --require linux/amd64 \
+            --require linux/arm64
+          docker buildx imagetools inspect "${IMAGE}:${{ github.sha }}"
 
-      - name: Upload Trivy SARIF report
+      - name: Clean up local OCI layout
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: 'trivy-${{ matrix.image }}.sarif'
+        run: rm -rf "/tmp/${{ matrix.image }}-oci"
