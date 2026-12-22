@@ -94,11 +94,37 @@ do not pass secret values on the CLI or store them in values files.
 
 ### 4.2 Docker Compose (self-hosted fallback)
 
+`docker-compose.prod.yml` enforces fail-closed environment validation (no default
+passwords or JWT secrets), bounded JSON log rotation (`10m` × `5` compressed files
+per container), `no-new-privileges`, and two-tier network isolation (`frontend`
+for `proxy`/`dashboard`/`backend-*`, and an `internal: true` `backend-internal`
+network for `postgres`, `redis`, and `jaeger`).
+
+Required environment variables (populate `.env` from your secret manager; never
+commit `.env` and never print resolved secrets with `docker compose config`):
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD` | Yes | PostgreSQL password — use URL-safe chars (`A-Za-z0-9._~-`) only; do not percent-encode (passed raw to Postgres and interpolated into `DATABASE_URL`) |
+| `REDIS_PASSWORD` | Yes | Redis password — use URL-safe chars (`A-Za-z0-9._~-`) only; do not percent-encode (used by `redis-server`, `REDISCLI_AUTH`, `REDIS_URL`, and BullMQ) |
+| `JWT_SECRET` | Yes | Backend JWT signing secret (minimum 32 random characters) |
+| `SEP24_INTERACTIVE_URL_JWT_SECRET` | Yes | SEP-24 interactive URL signing secret |
+| `STELLAR_NETWORK_PASSPHRASE` | Yes | Stellar network passphrase (`Public Global Stellar Network ; September 2015` for mainnet) |
+| `PRODUCTION_CORS_ORIGINS` | Yes | Comma-separated allowed dashboard/client origins (avoid `*` in production) |
+| `POSTGRES_USER` / `POSTGRES_DB` | Optional | Defaults to `anchorpoint` |
+
 ```bash
 cp .env.example .env              # populate from the secret manager; .env is gitignored
+docker compose -f docker-compose.prod.yml config --quiet   # validate without printing secrets
 docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d --remove-orphans
 docker compose -f docker-compose.prod.yml ps
+
+# Optional profiles:
+#   Monitoring (Jaeger on internal network):
+#     docker compose -f docker-compose.prod.yml --profile monitoring up -d
+#   One-shot smoke test (exits when finished, restart: "no"):
+#     docker compose -f docker-compose.prod.yml --profile smoke run --rm smoke-test
 ```
 
 ## 5. Health checks and smoke tests
