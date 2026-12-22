@@ -17,12 +17,13 @@ on:
     paths:
       - 'backend/Dockerfile'
       - 'backend/package.json'
-      - 'backend/package-lock.json'
       - 'dashboard/Dockerfile'
       - 'dashboard/nginx.conf'
       - 'dashboard/package.json'
       - 'package.json'
       - 'package-lock.json'
+      - '.dockerignore'
+      - 'tools/validate-env.js'
       - 'docker-compose.yml'
       - '.github/workflows/docker.yml'
   pull_request:
@@ -30,12 +31,13 @@ on:
     paths:
       - 'backend/Dockerfile'
       - 'backend/package.json'
-      - 'backend/package-lock.json'
       - 'dashboard/Dockerfile'
       - 'dashboard/nginx.conf'
       - 'dashboard/package.json'
       - 'package.json'
       - 'package-lock.json'
+      - '.dockerignore'
+      - 'tools/validate-env.js'
       - '.github/workflows/docker.yml'
   # Lets a maintainer (re)build a manifest list for an existing ref without
   # waiting for a matching push.
@@ -66,11 +68,11 @@ jobs:
       matrix:
         include:
           - image: backend
-            context: ./backend
+            context: .
             dockerfile: backend/Dockerfile
             platform: linux/amd64
           - image: backend
-            context: ./backend
+            context: .
             dockerfile: backend/Dockerfile
             platform: linux/arm64
           - image: dashboard
@@ -104,6 +106,43 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.platform }}
 
+      - name: Verify non-root user, runtime health, clean shutdown, and image size
+        if: matrix.platform == 'linux/amd64'
+        run: |
+          set -euo pipefail
+          OWNER_LC=$(echo "${{ env.IMAGE_OWNER }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="${{ env.REGISTRY }}/${OWNER_LC}/${{ matrix.image }}:${{ github.sha }}"
+          SIZE_BYTES=$(docker image inspect --format '{{.Size}}' "$IMAGE")
+          SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
+          echo "### Image verification: ${{ matrix.image }} (${{ matrix.platform }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Size: **${SIZE_MB} MB** (${SIZE_BYTES} bytes)" >> "$GITHUB_STEP_SUMMARY"
+
+          UID_OUT=$(docker run --rm --entrypoint id "$IMAGE" -u)
+          echo "- Runtime UID: \`$UID_OUT\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$UID_OUT" = "0" ]; then
+            echo "::error::Container ${{ matrix.image }} is running as root (UID 0)!"
+            exit 1
+          fi
+
+          if [ "${{ matrix.image }}" = "backend" ]; then
+            test "$UID_OUT" = "10001"
+            docker run --rm --entrypoint node "$IMAGE" -e "const { createRequire } = require('module'); const req = createRequire('/app/backend/package.json'); req('@prisma/client'); req('express'); console.log('backend-deps-ok')"
+            docker run --rm --entrypoint sh "$IMAGE" -c "test -x /app/docker-entrypoint.sh && test -f /app/tools/validate-env.js && test -f /app/backend/dist/index.js && test -d /app/uploads"
+          elif [ "${{ matrix.image }}" = "dashboard" ]; then
+            test "$UID_OUT" = "101"
+            CID=$(docker run -d --rm "$IMAGE")
+            trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+            for i in $(seq 1 15); do
+              if docker exec "$CID" wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/health >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+            docker exec "$CID" wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/health
+            docker stop -t 10 "$CID"
+            trap - EXIT
+          fi
+
       - name: Scan ${{ matrix.image }} image for HIGH/CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@0.28.0
         with:
@@ -135,7 +174,7 @@ jobs:
       matrix:
         include:
           - image: backend
-            context: ./backend
+            context: .
             dockerfile: backend/Dockerfile
           - image: dashboard
             context: .
