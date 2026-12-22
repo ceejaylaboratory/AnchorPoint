@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 import logger from '../utils/logger';
@@ -10,7 +11,7 @@ export const WRITE_BATCH_SIZE = 100;
 /** Maximum time (ms) to hold events in the write buffer before flushing. */
 export const WRITE_FLUSH_INTERVAL_MS = 500;
 
-type PendingEvent = Parameters<typeof prisma.contractEvent.createMany>[0]['data'][number];
+type PendingEvent = Prisma.ContractEventCreateManyInput;
 
 export class EventIndexerService {
     private rpcServer: rpc.Server;
@@ -106,27 +107,11 @@ export class EventIndexerService {
 
     /**
      * Resolve the next ledger to begin indexing from.
-     * Uses persistent cursor stored in DB for crash-safe resumption.
+     * Falls back to the newest indexed event for crash-safe resumption.
      */
     private async resolveStartLedger(): Promise<number> {
         if (this.lastIndexedLedger !== null) {
             return this.lastIndexedLedger + 1;
-        }
-
-        // Check for persisted cursor in database first
-        const cursor = await prisma.systemConfig.findFirst({
-            where: { key: 'event_indexer_cursor' },
-            select: { value: true },
-        });
-
-        if (cursor && cursor.value) {
-            try {
-                const parsed = JSON.parse(cursor.value);
-                this.lastIndexedLedger = parsed.lastLedger;
-                return parsed.lastLedger + 1;
-            } catch {
-                // Invalid cursor format, fall through to DB query
-            }
         }
 
         const lastEvent = await prisma.contractEvent.findFirst({

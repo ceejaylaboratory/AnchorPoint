@@ -43,6 +43,7 @@ export const ProblemTypes = {
  */
 export enum ErrorCode {
   // Validation
+  BAD_REQUEST = 'BAD_REQUEST',
   VALIDATION_ERROR = 'VALIDATION_ERROR',
   INVALID_PARAMETER = 'INVALID_PARAMETER',
   MISSING_REQUIRED_FIELD = 'MISSING_REQUIRED_FIELD',

@@ -1,4 +1,10 @@
 import { Router, Request, Response } from 'express';
+import { validate } from '../middleware/validate.middleware';
+import {
+  dailyReportQuerySchema,
+  monthlyReportQuerySchema,
+  reportHistoryQuerySchema,
+} from '../schemas/payments.schemas';
 import {
   generateDailyReport,
   generateMonthlyReport,
@@ -51,7 +57,7 @@ const router = Router();
  *       500:
  *         description: Internal server error
  */
-router.get('/daily', (req: Request, res: Response) => {
+router.get('/daily', validate({ query: dailyReportQuerySchema }), (req: Request, res: Response) => {
   return generateDailyReport(req, res);
 });
 
@@ -103,7 +109,7 @@ router.get('/daily', (req: Request, res: Response) => {
  *       500:
  *         description: Internal server error
  */
-router.get('/monthly', (req: Request, res: Response) => {
+router.get('/monthly', validate({ query: monthlyReportQuerySchema }), (req: Request, res: Response) => {
   return generateMonthlyReport(req, res);
 });
 
@@ -136,7 +142,7 @@ router.get('/monthly', (req: Request, res: Response) => {
  *       500:
  *         description: Internal server error
  */
-router.get('/daily/export', (req: Request, res: Response) => {
+router.get('/daily/export', validate({ query: dailyReportQuerySchema }), (req: Request, res: Response) => {
   return exportDailyReport(req, res);
 });
 
@@ -175,7 +181,7 @@ router.get('/daily/export', (req: Request, res: Response) => {
  *       500:
  *         description: Internal server error
  */
-router.get('/monthly/export', (req: Request, res: Response) => {
+router.get('/monthly/export', validate({ query: monthlyReportQuerySchema }), (req: Request, res: Response) => {
   return exportMonthlyReport(req, res);
 });
 
@@ -211,7 +217,7 @@ router.get('/monthly/export', (req: Request, res: Response) => {
  *       500:
  *         description: Internal server error
  */
-router.get('/history', (req: Request, res: Response) => {
+router.get('/history', validate({ query: reportHistoryQuerySchema }), (req: Request, res: Response) => {
   return getReportHistory(req, res);
 });
 

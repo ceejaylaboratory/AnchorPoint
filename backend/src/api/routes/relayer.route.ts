@@ -5,6 +5,13 @@
  */
 
 import { Router } from 'express';
+import { validate } from '../middleware/validate.middleware';
+import {
+  relayerApprovalBodySchema,
+  relayerFeeBumpBodySchema,
+  relayerFeeEstimateQuerySchema,
+  relayerSubmitBodySchema,
+} from '../schemas/payments.schemas';
 import {
   submitApproval,
   verifySignature,
@@ -16,6 +23,9 @@ import {
 } from '../controllers/relayer.controller';
 
 const router = Router();
+
+/** Relayer clients read `success` on failures as well as `error`. */
+const FAILED = { extra: { success: false } };
 
 
 /**
@@ -71,7 +81,7 @@ const router = Router();
  *       500:
  *         description: Internal server error
  */
-router.post('/approve', submitApproval);
+router.post('/approve', validate({ body: relayerApprovalBodySchema }, FAILED), submitApproval);
 
 /**
  * @swagger
@@ -102,7 +112,7 @@ router.post('/approve', submitApproval);
  *       500:
  *         description: Internal server error
  */
-router.post('/verify', verifySignature);
+router.post('/verify', validate({ body: relayerApprovalBodySchema }, { extra: { valid: false } }), verifySignature);
 
 /**
  * @swagger
@@ -135,7 +145,7 @@ router.post('/verify', verifySignature);
  *       500:
  *         description: Internal server error
  */
-router.post('/submit', submitSignedTransaction);
+router.post('/submit', validate({ body: relayerSubmitBodySchema }, FAILED), submitSignedTransaction);
 
 /**
  * @swagger
@@ -186,7 +196,7 @@ router.get('/config', getRelayerConfig);
  *       500:
  *         description: Internal server error
  */
-router.get('/fee-estimate', getFeeEstimate);
+router.get('/fee-estimate', validate({ query: relayerFeeEstimateQuerySchema }, FAILED), getFeeEstimate);
 
 /**
  * @swagger
@@ -221,7 +231,7 @@ router.get('/fee-estimate', getFeeEstimate);
  *       500:
  *         description: Internal server error
  */
-router.post('/fee-bump', submitFeeBump);
+router.post('/fee-bump', validate({ body: relayerFeeBumpBodySchema }, FAILED), submitFeeBump);
 
 export default router;
 

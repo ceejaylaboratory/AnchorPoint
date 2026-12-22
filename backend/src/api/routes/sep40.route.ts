@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { sep40Controller } from '../controllers/sep40.controller';
+import { validate } from '../middleware/validate.middleware';
+import { sep40RatesBodySchema } from '../schemas/sep.schemas';
 
 const router = Router();
 
@@ -89,27 +91,9 @@ const router = Router();
  *                 message:
  *                   type: string
  */
-router.post('/rates', async (req: Request, res: Response) => {
+router.post('/rates', validate({ body: sep40RatesBodySchema }, { error: 'invalid_request' }), async (req: Request, res: Response) => {
   try {
     const { pairs } = req.body;
-
-    // Validate required parameters
-    if (!pairs || !Array.isArray(pairs) || pairs.length === 0) {
-      return res.status(400).json({
-        error: 'invalid_request',
-        message: 'Request body must contain a "pairs" array with at least one asset pair',
-      });
-    }
-
-    // Validate each pair
-    for (const pair of pairs) {
-      if (!pair.sell_asset || !pair.buy_asset) {
-        return res.status(400).json({
-          error: 'invalid_request',
-          message: 'Each pair must have "sell_asset" and "buy_asset" properties',
-        });
-      }
-    }
 
     const swapRates = await sep40Controller.getSwapRates(pairs);
     res.json(swapRates);

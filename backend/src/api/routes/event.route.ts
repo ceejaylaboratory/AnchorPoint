@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { eventController } from '../controllers/event.controller';
+import { validate } from '../middleware/validate.middleware';
+import { eventsQuerySchema } from '../schemas/payments.schemas';
 import { webhookSignatureMiddleware } from '../middleware/auth.middleware';
 import { horizonWebhookMiddleware } from '../middleware/horizon-webhook.middleware';
 import logger from '../../utils/logger';
@@ -39,7 +41,7 @@ const router = Router();
  *       500:
  *         description: Server error
  */
-router.get('/', eventController.getEvents);
+router.get('/', validate({ query: eventsQuerySchema }), eventController.getEvents);
 
 /**
  * @swagger

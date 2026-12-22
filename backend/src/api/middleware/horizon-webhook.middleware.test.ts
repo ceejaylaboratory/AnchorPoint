@@ -146,6 +146,25 @@ describe('horizon-webhook.middleware', () => {
       expect(status).not.toHaveBeenCalled();
     });
 
+    it('rejects a body-only signature replayed with a fresh timestamp header', () => {
+      const bodyStr = JSON.stringify(payloadObj);
+      const req = makeMockReq({
+        headers: {
+          'x-stellar-signature': computeHorizonSignature(bodyStr, secret),
+          'x-stellar-timestamp': String(Math.floor(Date.now() / 1000)),
+        },
+        body: payloadObj,
+        rawBody: bodyStr,
+      });
+      const { res, status } = makeMockRes();
+      const next = jest.fn();
+
+      horizonWebhookMiddleware(req, res, next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(status).toHaveBeenCalledWith(401);
+    });
+
     it('returns 401 when X-Stellar-Signature header is missing', () => {
       const req = makeMockReq({ headers: {} });
       const { res, status, json } = makeMockRes();

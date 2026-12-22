@@ -2,19 +2,23 @@ import { Router, Response, Request } from 'express';
 import { z } from 'zod';
 import prisma from '../../lib/prisma';
 import { authMiddleware, AuthRequest } from '../middleware/auth.middleware';
+import { validate } from '../middleware/validate.middleware';
 import { UserPasswordResetService } from '../../services/user-password-reset.service';
 import { createRateLimiter } from '../middleware/rate-limit.middleware';
 
 const router = Router();
 const userPasswordResetService = new UserPasswordResetService();
 
-const passwordResetRequestSchema = z.object({
-  email: z.string().email(),
+const passwordResetRequestSchema = z.strictObject({
+  email: z.string().email('Invalid email').max(254),
 });
 
-const passwordResetConfirmSchema = z.object({
-  token: z.string(),
-  newPassword: z.string().min(12),
+const passwordResetConfirmSchema = z.strictObject({
+  token: z.string().min(1, 'token is required').max(512),
+  newPassword: z
+    .string()
+    .min(12, 'newPassword must be at least 12 characters')
+    .max(128, 'newPassword must be at most 128 characters'),
 });
 
 const passwordResetLimiter = createRateLimiter({
@@ -43,14 +47,9 @@ const passwordResetLimiter = createRateLimiter({
  *       200:
  *         description: Reset request accepted
  */
-router.post('/password-reset/request', passwordResetLimiter, async (req: Request, res: Response) => {
-  const parsed = passwordResetRequestSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ status: 'error', message: 'Invalid email' });
-  }
-
+router.post('/password-reset/request', passwordResetLimiter, validate({ body: passwordResetRequestSchema }, { extra: { status: 'error' } }), async (req: Request, res: Response) => {
   try {
-    await userPasswordResetService.requestPasswordReset(parsed.data.email);
+    await userPasswordResetService.requestPasswordReset(req.body.email);
     res.json({
       status: 'success',
       message: 'If an account exists for that email, a password reset link has been sent.',
@@ -82,14 +81,9 @@ router.post('/password-reset/request', passwordResetLimiter, async (req: Request
  *       200:
  *         description: Password updated
  */
-router.post('/password-reset/confirm', async (req: Request, res: Response) => {
-  const parsed = passwordResetConfirmSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ status: 'error', message: 'Invalid payload' });
-  }
-
+router.post('/password-reset/confirm', validate({ body: passwordResetConfirmSchema }, { extra: { status: 'error' } }), async (req: Request, res: Response) => {
   try {
-    await userPasswordResetService.confirmPasswordReset(parsed.data.token, parsed.data.newPassword);
+    await userPasswordResetService.confirmPasswordReset(req.body.token, req.body.newPassword);
     res.json({ status: 'success', message: 'Password has been reset successfully.' });
   } catch (error) {
     console.error('Failed to confirm password reset', error);

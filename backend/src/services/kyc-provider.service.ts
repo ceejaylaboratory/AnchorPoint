@@ -37,11 +37,6 @@ export interface IKycProvider {
     data: KycSubmissionInput,
     documents: Record<string, string>
   ): Promise<KycSubmissionResult>;
-  verifyWebhookSignature(
-    payload: string,
-    signature: string | undefined,
-    headers?: Record<string, unknown>
-  ): boolean;
   parseWebhook(payload: unknown): KycWebhookResult | null;
 }
 
@@ -81,14 +76,6 @@ const normalizeStatus = (rawStatus: string): KycStatus => {
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 
-const timingSafeMatch = (expected: string, actual: string): boolean => {
-  const expectedBuffer = Buffer.from(expected);
-  const actualBuffer = Buffer.from(actual);
-
-  if (expectedBuffer.length !== actualBuffer.length) return false;
-  return crypto.timingSafeEqual(expectedBuffer, actualBuffer);
-};
-
 class MockKycProvider implements IKycProvider {
   readonly providerName = 'mock';
 
@@ -120,10 +107,6 @@ class MockKycProvider implements IKycProvider {
       status: KycStatus.ACCEPTED,
       message: 'Customer approved automatically.',
     };
-  }
-
-  verifyWebhookSignature(_payload: string, signature: string | undefined): boolean {
-    return signature === 'mock-valid-signature';
   }
 
   parseWebhook(payload: unknown): KycWebhookResult | null {
@@ -193,16 +176,6 @@ class PersonaKycProvider implements IKycProvider {
       providerRef: body.data?.id,
       status: normalizeStatus(body.data?.attributes?.status ?? 'pending'),
     };
-  }
-
-  verifyWebhookSignature(payload: string, signature: string | undefined): boolean {
-    if (!config.KYC_WEBHOOK_SECRET || !signature) return false;
-    const expected = crypto
-      .createHmac('sha256', config.KYC_WEBHOOK_SECRET)
-      .update(payload)
-      .digest('hex');
-
-    return timingSafeMatch(expected, signature);
   }
 
   parseWebhook(payload: unknown): KycWebhookResult | null {
@@ -293,17 +266,6 @@ class ShuftiKycProvider implements IKycProvider {
     };
   }
 
-  verifyWebhookSignature(payload: string, signature: string | undefined): boolean {
-    if (!config.KYC_WEBHOOK_SECRET || !signature) return false;
-
-    const expected = crypto
-      .createHmac('sha256', config.KYC_WEBHOOK_SECRET)
-      .update(payload)
-      .digest('hex');
-
-    return timingSafeMatch(expected, signature);
-  }
-
   parseWebhook(payload: unknown): KycWebhookResult | null {
     const body = asRecord(payload);
     if (!body) return null;
@@ -357,14 +319,6 @@ class CircuitBreakerKycProvider implements IKycProvider {
     documents: Record<string, string>
   ): Promise<KycSubmissionResult> {
     return this.breaker.fire(data, documents);
-  }
-
-  verifyWebhookSignature(
-    payload: string,
-    signature: string | undefined,
-    headers?: Record<string, unknown>
-  ): boolean {
-    return this.provider.verifyWebhookSignature(payload, signature, headers);
   }
 
   parseWebhook(payload: unknown): KycWebhookResult | null {

@@ -35,7 +35,6 @@ export class MetricsService {
   private sepTransactionCompletionDuration: Histogram<string>;
   private rateLimitHitsTotal: Counter<string>;
   private authFailuresTotal: Counter<string>;
-  private abuseHttpRequestsTotal: Counter<string>;
   private webhookRejectsTotal: Counter<string>;
   private queueLagSeconds: Gauge<string>;
   private queueLagObservations: Histogram<string>;
@@ -68,7 +67,7 @@ export class MetricsService {
     this.httpRequestsTotal = new promClient.Counter({
       name: 'http_requests_total',
       help: 'Total number of HTTP requests by status code (SLO-1 API availability: 5xx vs total)',
-      labelNames: ['method', 'path', 'status_code'] as const,
+      labelNames: ['method', 'path', 'status_code', 'status_class'] as const,
       registers: [this.registry],
     });
 
@@ -320,17 +319,13 @@ export class MetricsService {
       registers: [this.registry],
     });
 
-    this.abuseHttpRequestsTotal = new promClient.Counter({
-      name: 'http_requests_total',
-      help: 'Total number of HTTP requests by method, route, and status class',
-      labelNames: ['method', 'route', 'status_class'] as const,
-      registers: [this.registry],
-    });
-
     this.webhookRejectsTotal = new promClient.Counter({
       name: 'webhook_rejects_total',
       help: 'Total number of rejected webhook deliveries by reason',
       labelNames: ['reason'] as const,
+      registers: [this.registry],
+    });
+
     // SLO: Queue lag (SLO-5) — age of the oldest pending job in each queue.
     this.queueLagSeconds = new promClient.Gauge({
       name: 'queue_lag_seconds',
@@ -464,13 +459,6 @@ export class MetricsService {
   }
 
   /**
-   * #1839: Record an HTTP request by method, route, and status class (e.g. '2xx', '4xx', '5xx').
-   */
-  incrementHttpRequestStatusClass(method: string, route: string, statusClass: string): void {
-    this.abuseHttpRequestsTotal.inc({ method, route, status_class: statusClass });
-  }
-
-  /**
    * #1839: Record a rejected webhook delivery by reason.
    */
   incrementWebhookReject(reason: string): void {
@@ -485,7 +473,12 @@ export class MetricsService {
     path: string,
     statusCode: number
   ): void {
-    this.httpRequestsTotal.inc({ method, path, status_code: statusCode });
+    this.httpRequestsTotal.inc({
+      method,
+      path,
+      status_code: statusCode,
+      status_class: `${Math.floor(statusCode / 100)}xx`,
+    });
     if (statusCode >= 400) {
       this.incrementError(statusCode >= 500 ? 'http_5xx' : 'http_4xx', path);
     }

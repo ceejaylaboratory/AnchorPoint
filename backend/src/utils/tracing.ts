@@ -60,6 +60,7 @@ export interface TracingContext {
   spanId?: string;
   otelContext?: Context;
   correlationId?: string;
+  requestId?: string;
 }
 
 class TracingManager {
@@ -213,6 +214,7 @@ export const traceSync = <T>(
   attributes?: Record<string, any>
 ) => tracingManager.traceSync(name, fn, kind, attributes);
 
+export const getTraceContext = () => tracingManager.getCurrentContext();
 export const getCurrentTraceId = () => tracingManager.getTraceId();
 export const getCurrentSpanId = () => tracingManager.getSpanId();
 export const addTraceEvent = (name: string, attributes?: Record<string, any>) => 

@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { validate } from '../middleware/validate.middleware';
+import { idParams } from '../schemas/common.schemas';
 import { requireRole } from '../middleware/auth.middleware';
 import {
   switchNetworkSchema,
@@ -240,7 +241,7 @@ router.post('/network', requireWriteAccess, validate({ body: switchNetworkSchema
  *       200:
  *         description: Transaction status updated successfully
  */
-router.patch('/transactions/:id', requireWriteAccess, validate({ body: patchTransactionSchema }), async (req: Request, res: Response) => {
+router.patch('/transactions/:id', requireWriteAccess, validate({ params: idParams(), body: patchTransactionSchema }), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { status, stellar_transaction_id, external_transaction_id, amount_out, amount_fee } = req.body;
@@ -541,6 +542,9 @@ const auditLogsQuerySchema = z.object({
  *     summary: List administrative audit log entries (alias of /admin/audit-logs)
  *     tags: [Admin]
  *     description: Supports the same query parameters, including startDate/endDate range filtering.
+ *     responses:
+ *       200:
+ *         description: Paginated list of audit log entries
  * /admin/audit-logs:
  *   get:
  *     summary: List administrative audit log entries
@@ -712,7 +716,7 @@ router.get('/queues/notification-dlq', requireReadAccess, async (req: Request, r
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post('/queues/notification-dlq/:jobId/retry', requireWriteAccess, async (req: Request, res: Response) => {
+router.post('/queues/notification-dlq/:jobId/retry', requireWriteAccess, validate({ params: idParams('jobId') }), async (req: Request, res: Response) => {
   try {
     const retried = await retryNotificationDlqJob(req.params.jobId);
     if (!retried) {

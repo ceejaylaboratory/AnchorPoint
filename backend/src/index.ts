@@ -26,7 +26,8 @@ import multisigRouter from './api/routes/multisig.route';
 import sep31Router from './api/routes/sep31.route';
 
 import authRouter from './api/routes/auth.route';
-import { errorHandler } from './api/middleware/error-handler.middleware';
+import { errorHandler, notFoundHandler } from './api/middleware/error-handler.middleware';
+import { requestContextMiddleware } from './api/middleware/request-context.middleware';
 import { metricsMiddleware, connectionTracker } from './api/middleware/metrics.middleware';
 import { securityHeadersMiddleware } from './api/middleware/security-headers.middleware';
 import { sanitizeRequestMiddleware } from './api/middleware/sanitize.middleware';
@@ -62,7 +63,6 @@ import contractQueueService from './services/contract-queue.service';
 import { checkMigrationsOnStartup } from './services/migration-check.service';
 import { notifyServerStarted } from './services/startup-notify.service';
 import * as Sentry from '@sentry/node';
-import { httpRequestsTotal } from './utils/metrics';
 
 // Prefer IPv4 for DNS resolution. Docker's embedded DNS can stall on AAAA lookups
 // for container hostnames (stellar-core, soroban-rpc), causing ETIMEDOUT/ENOTFOUND
@@ -95,7 +95,7 @@ function withDnsRetry<T extends http.Agent>(agent: T, maxRetries = 3): T {
     }
 
     let attempt = 0;
-    const attemptConnection = (): void => {
+    const attemptConnection = (): ReturnType<typeof originalCreateConnection> => {
       attempt += 1;
       const socket = originalCreateConnection(options as never, ((err: Error | null, ...rest: unknown[]) => {
         const code = (err as NodeJS.ErrnoException | null)?.code;
@@ -259,7 +259,7 @@ function scrubSentryEvent(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
     event.extra = scrubValue(event.extra) as Record<string, unknown>;
   }
   if (event.contexts) {
-    event.contexts = scrubValue(event.contexts) as Record<string, unknown>;
+    event.contexts = scrubValue(event.contexts) as Sentry.ErrorEvent['contexts'];
   }
   if (event.breadcrumbs) {
     event.breadcrumbs = event.breadcrumbs.map((breadcrumb) => ({
@@ -307,6 +307,8 @@ const dockerHttpsAgent = withDnsRetry(new http.Agent({ keepAlive: true }));
 app.set('dockerHttpAgent', dockerHttpAgent);
 app.set('dockerHttpsAgent', dockerHttpsAgent);
 app.disable('x-powered-by');
+// First, so every response carries a request id and every error the shared shape.
+app.use(requestContextMiddleware);
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -325,18 +327,6 @@ app.use(
 );
 app.use(securityHeadersMiddleware);
 app.use(tracingMiddleware);
-app.use((req: Request, res: Response, next) => {
-  res.on('finish', () => {
-    const routePath = (req.route?.path as string | undefined) || req.baseUrl || req.path || 'unknown';
-    const statusClass = `${Math.floor(res.statusCode / 100)}xx`;
-    httpRequestsTotal.inc({
-      method: req.method,
-      route: routePath,
-      status_class: statusClass,
-    });
-  });
-  next();
-});
 const PORT = config.PORT;
 
 const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.PRODUCTION_CORS_ORIGINS || '';
@@ -368,17 +358,19 @@ const corsOptions = {
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['X-Request-Id'],
   optionsSuccessStatus: 200,
 };
 app.use(cors(corsOptions));
 app.use(
   express.json({
+    limit: '100kb',
     verify: (req: Request & { rawBody?: string }, _res: Response, buf: Buffer) => {
       req.rawBody = buf.toString('utf8');
     },
   }),
 );
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(sanitizationMiddleware());
 app.use(sanitizeRequestMiddleware);
 
@@ -750,6 +742,9 @@ app.use('/api/recurring-payments', recurringPaymentsRouter);
 
 // BullMQ queue monitoring dashboard (#362) — admin-only in production
 app.use('/api/queue-dashboard', queueDashboardRouter);
+
+// Unmatched routes answer with the same error shape as everything else.
+app.use(notFoundHandler);
 
 // Sentry error handler must be registered before the custom error handler.
 if (SENTRY_ENABLED) {

@@ -1,57 +1,55 @@
 import { Request, Response, NextFunction } from 'express';
-import { ZodSchema, ZodError } from 'zod';
+import { ZodError, ZodType } from 'zod';
+import { FieldIssue, getRequestId, toFieldIssues, validationErrorBody } from '../../utils/api-error';
+
+export interface RequestSchemas {
+  body?: ZodType;
+  query?: ZodType;
+  params?: ZodType;
+  /** Checked only: headers are never replaced with the parsed value. */
+  headers?: ZodType;
+}
+
+export interface ValidateOptions {
+  /** Machine token to send as `error`, for SEP clients that match on it. */
+  error?: string | ((issues: FieldIssue[]) => string);
+  /** Legacy members some endpoints always include in failures, e.g. `{ success: false }`. */
+  extra?: Record<string, unknown>;
+}
 
 /**
- * Middleware for validating Express request segments (body, query, params)
- * Standardized to produce RFC 7807-compatible error response format with per-field details.
- * @param schema - An object containing Zod schemas for body, query, and params
+ * Validates request segments against Zod schemas before the handler runs and
+ * replaces them with the parsed values, so members a schema does not declare
+ * never reach the handler. Invalid input is answered with 400 and per-field
+ * details in the shared error contract (#1743, #1744).
  */
-export const validate = (schema: {
-  body?: ZodSchema;
-  query?: ZodSchema;
-  params?: ZodSchema;
-}) => {
+export const validate = (schemas: RequestSchemas, options: ValidateOptions = {}) => {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
-      if (schema.body) {
-        req.body = await schema.body.parseAsync(req.body);
+      if (schemas.headers) {
+        await schemas.headers.parseAsync(req.headers);
       }
-      if (schema.query) {
-        req.query = await schema.query.parseAsync(req.query) as any;
+      if (schemas.params) {
+        req.params = (await schemas.params.parseAsync(req.params)) as Request['params'];
       }
-      if (schema.params) {
-        req.params = await schema.params.parseAsync(req.params) as any;
+      if (schemas.query) {
+        req.query = (await schemas.query.parseAsync(req.query)) as Request['query'];
       }
-      return next();
+      if (schemas.body) {
+        // A request without a body leaves `req.body` undefined on some paths.
+        req.body = await schemas.body.parseAsync(req.body ?? {});
+      }
     } catch (error) {
       if (error instanceof ZodError) {
-        const fields: Record<string, string> = {};
-        for (const issue of error.issues) {
-          const fieldPath = issue.path.join('.');
-          if (fieldPath) {
-            fields[fieldPath] = issue.message;
-          }
-        }
+        const token =
+          typeof options.error === 'function' ? options.error(toFieldIssues(error)) : options.error;
         return res.status(400).json({
-          error: {
-            code: 'VALIDATION_ERROR',
-            message: 'Validation failed',
-            details: {
-              fields,
-              issues: error.issues.map(issue => ({
-                path: issue.path,
-                message: issue.message,
-              })),
-            },
-          },
+          ...options.extra,
+          ...validationErrorBody(error, getRequestId(req, res), token),
         });
       }
-      return res.status(500).json({
-        error: {
-          code: 'INTERNAL_SERVER_ERROR',
-          message: 'Internal server error during validation',
-        },
-      });
+      return next(error);
     }
+    return next();
   };
 };

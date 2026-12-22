@@ -282,13 +282,13 @@ export function createHorizonWebhookMiddleware(
 
     const rawBody = extractRawBody(req);
 
-    // Check HMAC over `${rawTimestamp}.${rawBody}` as well as raw `rawBody` (when timestamp came from header/body)
-    const expectedWithTimestamp = computeHorizonSignature(rawBody, secret, String(rawTimestamp));
-    const expectedRawOnly = computeHorizonSignature(rawBody, secret);
-
+    // A digest over the body alone only proves freshness when the timestamp is
+    // part of that body. Accepting it next to a header timestamp would let anyone
+    // replay a captured request by sending a new header.
+    const timestampIsInBody = parsed.timestamp === undefined && fallbackHeaderTs === undefined;
     const isValid =
-      safeCompare(expectedWithTimestamp, parsed.signature) ||
-      safeCompare(expectedRawOnly, parsed.signature);
+      safeCompare(computeHorizonSignature(rawBody, secret, String(rawTimestamp)), parsed.signature) ||
+      (timestampIsInBody && safeCompare(computeHorizonSignature(rawBody, secret), parsed.signature));
 
     if (!isValid) {
       logger.warn('Horizon webhook HMAC signature verification failed', {

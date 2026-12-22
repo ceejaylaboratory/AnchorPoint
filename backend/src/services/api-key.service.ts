@@ -27,7 +27,6 @@ export class ApiKeyFormatError extends Error {
 export function isValidApiKeyFormat(key: string): boolean {
   return API_KEY_FORMAT.test(key);
 }
-}
 
 export class ApiKeyService {
   async createKey(ownerId: string, tier: Tier, expiresInDays?: number): Promise<ApiKeyRecord> {

@@ -77,15 +77,16 @@ model AdminPasswordResetToken {
 model ApiKey {
   id        String   @id @default(uuid())
   key       String   @unique
-  userId    String
-  user      User     @relation(fields: [userId], references: [id])
+  ownerId   String   @map("userId")
+  user      User     @relation(fields: [ownerId], references: [id])
   tier      Tier     @default(Free)
   scopes    String[] @default([]) // Granular permission scopes: read:transactions, write:payments, etc.
   isActive  Boolean  @default(true)
+  usageCount Int     @default(0)
   createdAt DateTime @default(now())
 
   @@index([key])
-  @@index([userId])
+  @@index([ownerId])
 }
 
 enum RecurringPaymentScheduleStatus {
@@ -279,6 +280,7 @@ model KycCustomer {
   // document numbers, etc. Stored as a versioned envelope string.
   extraFields Json?
   extraFieldsKeyId String? // KMS key ID / key version used to encrypt `extraFields`
+  documents   KycDocument[]
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
@@ -327,12 +329,20 @@ model Quote {
   buyAsset      String
   buyAmount     String
   price         String
+  status        QuoteStatus @default(PENDING)
   expiresAt     DateTime?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
   @@index([sellAsset])
   @@index([buyAsset])
+  @@index([status, expiresAt])
+}
+
+enum QuoteStatus {
+  PENDING
+  EXECUTED
+  EXPIRED
 }
 
 model SystemConfig {
@@ -584,5 +594,4 @@ model EncryptionKey {
   @@index([status])
   @@index([provider])
   @@index([createdAt])
-}
 }

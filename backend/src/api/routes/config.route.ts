@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { validate } from '../middleware/validate.middleware';
+import { configAuditLogsQuerySchema, configVersionParamsSchema } from '../schemas/payments.schemas';
 import { getConfig, getUiConfig, getHistory, updateConfig, updateUiConfig, rollbackConfig, getAuditLogs } from '../controllers/config.controller';
 
 const router = Router();
@@ -78,7 +80,7 @@ router.get('/history', getHistory);
  *       401:
  *         description: Unauthorized
  */
-router.get('/audit-logs', getAuditLogs);
+router.get('/audit-logs', validate({ query: configAuditLogsQuerySchema }, { extra: { status: 'error' } }), getAuditLogs);
 
 /**
  * @swagger
@@ -133,6 +135,6 @@ router.post('/ui', updateUiConfig);
  *       404:
  *         description: Version not found
  */
-router.post('/rollback/:version', rollbackConfig);
+router.post('/rollback/:version', validate({ params: configVersionParamsSchema }, { extra: { status: 'error' } }), rollbackConfig);
 
 export default router;

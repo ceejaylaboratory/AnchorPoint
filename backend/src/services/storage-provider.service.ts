@@ -49,6 +49,16 @@ export function assertSafeStorageKey(key: string): void {
   }
 }
 
+/** Non-throwing variant of {@link assertSafeStorageKey}. */
+export function isSafeStorageKey(key: string): boolean {
+  try {
+    assertSafeStorageKey(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Generates a server-side storage key for a KYC document. The key is derived
  * exclusively from server-controlled values (owner id, document type, random
@@ -91,7 +101,6 @@ export function resolveSignedUrlExpiry(expiresInSeconds?: number): number {
   }
   return Math.min(Math.floor(expiresInSeconds), MAX_SIGNED_URL_EXPIRY_SECONDS);
 }
-=======
 
 const MAGIC_BYTES: Record<string, { bytes: number[]; offset?: number }> = {
   'image/jpeg': { bytes: [0xff, 0xd8, 0xff] },
@@ -323,6 +332,11 @@ export function createStorageProvider(config: StorageProviderConfig): StoragePro
 }
 
 export const storageProvider: StorageProvider = createStorageProvider(storageConfigFromEnv());
+
+/** Permanently deletes a stored object from the configured provider. */
+export async function deleteFile(key: string): Promise<void> {
+  await storageProvider.deleteObject(key);
+}
 
 /**
  * Issues a short-lived, object-scoped signed download URL after verifying that

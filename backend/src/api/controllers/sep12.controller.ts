@@ -325,19 +325,16 @@ export class Sep12Controller {
       logger.error('SEP-12 customer DELETE failed', {
         error: error instanceof Error ? error.message : 'Unknown error',
       });
-      res.status(404).json({ error: 'Customer not found' });
+      res.status(500).json({ error: 'Internal Server Error' });
     }
   }
 
+  /**
+   * POST /sep12/webhook
+   * The caller is authenticated by `kycWebhookSignatureMiddleware` on the route.
+   */
   async handleWebhook(req: AuthRequest, res: Response) {
     try {
-      const signature = req.headers['x-kyc-signature'] as string | undefined;
-      const payloadString = JSON.stringify(req.body);
-
-      if (!kycProvider.verifyWebhookSignature(payloadString, signature, req.headers)) {
-        return res.status(401).json({ error: 'Invalid signature' });
-      }
-
       const event = kycProvider.parseWebhook(req.body);
       if (!event) {
         return res.status(400).json({ error: 'Invalid webhook payload' });
@@ -431,6 +428,10 @@ export class Sep12Controller {
 
         if (!account || !field_name || !content_type || !file_size) {
           return res.status(400).json({ error: 'account, field_name, content_type, and file_size are required' });
+        }
+
+        if (req.user && req.user.publicKey !== account) {
+          return res.status(403).json({ error: 'Authenticated account does not match request account' });
         }
 
         if (!ALLOWED_CONTENT_TYPES.includes(content_type)) {

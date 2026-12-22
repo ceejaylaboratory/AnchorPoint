@@ -1,15 +1,24 @@
 import express from 'express';
 import request from 'supertest';
+
+jest.mock('../middleware/auth.middleware', () => ({
+  authMiddleware: (req: any, _res: unknown, next: () => void) => {
+    req.user = { publicKey: 'GCM5WPR4DDR24FSAX5LIEM4J7AI3KOWJYANSXEPKYXCSZOTAYXE75AFN' };
+    next();
+  },
+}));
+
+jest.mock('../../lib/prisma', () => ({
+  __esModule: true,
+  default: { user: { findUnique: jest.fn().mockRejectedValue(new Error('no database')) } },
+}));
+
 import sep6Router from './sep6.route';
 
 describe('Issue #915 — SEP-6 Parameter Validation', () => {
   const app = express();
   app.use(express.json());
-  // Mock authMiddleware to pass
-  app.use('/sep6', (req, res, next) => {
-    req.user = { account: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7' } as any;
-    next();
-  }, sep6Router);
+  app.use('/sep6', sep6Router);
 
   it('rejects deposit when asset_code is missing', async () => {
     const res = await request(app).get('/sep6/deposit');
