@@ -2,26 +2,36 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate.middleware';
+import { idParams, resourceId, stellarPublicKey, transactionXdr } from '../schemas/common.schemas';
 import multisigController from '../controllers/multisig.controller';
 
 const router = Router();
 
 // Validation schemas
-const createTransactionSchema = z.object({
-  envelopeXdr: z.string().min(1, 'Transaction envelope XDR is required'),
-  requiredSigners: z.array(z.string()).min(1, 'At least one required signer must be specified'),
-  threshold: z.number().int().min(1, 'Threshold must be at least 1'),
-  memo: z.string().optional(),
+/** Stellar accounts hold at most 20 signers plus the master key. */
+const MAX_SIGNERS = 21;
+
+const createTransactionSchema = z.strictObject({
+  envelopeXdr: transactionXdr('envelopeXdr'),
+  requiredSigners: z
+    .array(stellarPublicKey('requiredSigners'))
+    .min(1, 'At least one required signer must be specified')
+    .max(MAX_SIGNERS),
+  threshold: z.number().int().min(1, 'Threshold must be at least 1').max(255),
+  memo: z.string().max(88).optional(),
   expiresAt: z.string().datetime().optional(),
   metadata: z.record(z.string(), z.any()).optional(),
 });
 
-const addSignatureSchema = z.object({
-  signedEnvelopeXdr: z.string().min(1, 'Signed envelope XDR is required'),
+const addSignatureSchema = z.strictObject({
+  signedEnvelopeXdr: transactionXdr('signedEnvelopeXdr'),
 });
 
-const markNotificationsSchema = z.object({
-  notificationIds: z.array(z.string()).min(1, 'At least one notification ID is required'),
+const markNotificationsSchema = z.strictObject({
+  notificationIds: z
+    .array(resourceId('notificationIds'))
+    .min(1, 'At least one notification ID is required')
+    .max(500),
 });
 
 const queryStatusSchema = z.object({
@@ -32,22 +42,25 @@ const queryUnreadSchema = z.object({
   unreadOnly: z.enum(['true', 'false']).optional(),
 });
 
-const createAdminProposalSchema = z.object({
-  actionType: z.string().min(1, 'actionType is required'),
-  description: z.string().min(1, 'description is required'),
+const createAdminProposalSchema = z.strictObject({
+  actionType: z.string().min(1, 'actionType is required').max(128),
+  description: z.string().min(1, 'description is required').max(2000),
   payload: z.record(z.string(), z.any()),
-  requiredSigners: z.array(z.string()).min(1, 'At least one required signer is required'),
-  threshold: z.number().int().min(1).optional(),
+  requiredSigners: z
+    .array(stellarPublicKey('requiredSigners'))
+    .min(1, 'At least one required signer is required')
+    .max(MAX_SIGNERS),
+  threshold: z.number().int().min(1).max(MAX_SIGNERS).optional(),
 });
 
-const approveAdminProposalSchema = z.object({
-  signature: z.string().min(1, 'Cryptographic signature is required'),
-  signerPublicKey: z.string().optional(),
+const approveAdminProposalSchema = z.strictObject({
+  signature: z.string().min(1, 'Cryptographic signature is required').max(512),
+  signerPublicKey: stellarPublicKey('signerPublicKey').optional(),
 });
 
-const rejectAdminProposalSchema = z.object({
-  reason: z.string().optional(),
-  signerPublicKey: z.string().optional(),
+const rejectAdminProposalSchema = z.strictObject({
+  reason: z.string().max(2000).optional(),
+  signerPublicKey: stellarPublicKey('signerPublicKey').optional(),
 });
 
 const queryProposalStatusSchema = z.object({
@@ -237,7 +250,7 @@ router.post(
 router.post(
   '/transactions/:transactionId/sign',
   authMiddleware,
-  validate({ body: addSignatureSchema }),
+  validate({ params: idParams('transactionId'), body: addSignatureSchema }),
   multisigController.addSignature.bind(multisigController)
 );
 
@@ -282,6 +295,7 @@ router.post(
 router.get(
   '/transactions/:transactionId',
   authMiddleware,
+  validate({ params: idParams('transactionId') }),
   multisigController.getTransaction.bind(multisigController)
 );
 
@@ -408,6 +422,7 @@ router.get(
 router.post(
   '/transactions/:transactionId/submit',
   authMiddleware,
+  validate({ params: idParams('transactionId') }),
   multisigController.submitTransaction.bind(multisigController)
 );
 
@@ -600,6 +615,7 @@ router.get(
 router.get(
   '/proposals/:proposalId',
   authMiddleware,
+  validate({ params: idParams('proposalId') }),
   multisigController.getAdminProposalById.bind(multisigController)
 );
 
@@ -642,7 +658,7 @@ router.get(
 router.post(
   '/proposals/:proposalId/approve',
   authMiddleware,
-  validate({ body: approveAdminProposalSchema }),
+  validate({ params: idParams('proposalId'), body: approveAdminProposalSchema }),
   multisigController.approveAdminProposal.bind(multisigController)
 );
 
@@ -677,7 +693,7 @@ router.post(
 router.post(
   '/proposals/:proposalId/reject',
   authMiddleware,
-  validate({ body: rejectAdminProposalSchema }),
+  validate({ params: idParams('proposalId'), body: rejectAdminProposalSchema }),
   multisigController.rejectAdminProposal.bind(multisigController)
 );
 
@@ -705,6 +721,7 @@ router.post(
 router.post(
   '/proposals/:proposalId/execute',
   authMiddleware,
+  validate({ params: idParams('proposalId') }),
   multisigController.executeAdminProposal.bind(multisigController)
 );
 

@@ -1,9 +1,11 @@
 import { Request, Response, NextFunction } from 'express';
+import { MulterError } from 'multer';
 import {
   AppException,
   ApiProblem,
   ProblemTypes,
   ErrorCode,
+  BadRequestError,
   ValidationError,
   NotFoundError,
   ConflictError,
@@ -13,11 +15,191 @@ import {
   InternalServerError,
   ServiceUnavailableError,
 } from '../../types/errors';
+import { defaultsForStatus, getRequestId, normalizeErrorBody } from '../../utils/api-error';
 import logger from '../../utils/logger';
+import { AppError } from './error.middleware';
+
+interface MappedError {
+  status: number;
+  type: string;
+  code: string;
+  detail: string;
+  instance?: string;
+  errors?: ApiProblem['errors'];
+  details?: unknown;
+}
+
+/** Sends the shared error contract, together with the RFC 7807 members, as problem+json. */
+function sendProblem(req: Request, res: Response, error: MappedError): void {
+  const { status, type, code, detail, errors, details } = error;
+  const problem = {
+    type,
+    title: code,
+    status,
+    detail,
+    instance: error.instance ?? req.originalUrl,
+    code,
+    ...(errors ? { errors } : {}),
+    ...(details !== undefined ? { details } : {}),
+  };
+
+  res.setHeader('Content-Type', 'application/problem+json');
+  res.status(status).json(normalizeErrorBody(status, problem, getRequestId(req, res)));
+}
+
+/** Problem type for errors that only carry a status, e.g. AppError or body-parser failures. */
+function problemTypeForStatus(status: number): string {
+  switch (status) {
+    case 401:
+      return ProblemTypes.UNAUTHORIZED;
+    case 403:
+      return ProblemTypes.FORBIDDEN;
+    case 404:
+      return ProblemTypes.NOT_FOUND;
+    case 409:
+      return ProblemTypes.CONFLICT;
+    case 429:
+      return ProblemTypes.RATE_LIMIT_EXCEEDED;
+    case 502:
+    case 503:
+    case 504:
+      return ProblemTypes.SERVICE_UNAVAILABLE;
+    default:
+      return status >= 500 ? ProblemTypes.INTERNAL_SERVER_ERROR : ProblemTypes.BAD_REQUEST;
+  }
+}
+
+function fromMulterError(err: MulterError): MappedError {
+  const tooLarge = ['LIMIT_FILE_SIZE', 'LIMIT_FIELD_VALUE', 'LIMIT_FIELD_KEY'].includes(err.code);
+  return {
+    status: tooLarge ? 413 : 400,
+    type: ProblemTypes.BAD_REQUEST,
+    code: tooLarge ? 'PAYLOAD_TOO_LARGE' : 'INVALID_UPLOAD',
+    detail: err.message,
+  };
+}
+
+function fromPrismaError(prismaCode: string | undefined): MappedError | null {
+  if (prismaCode === 'P2002') {
+    return {
+      status: 409,
+      type: ProblemTypes.CONFLICT,
+      code: ErrorCode.ALREADY_EXISTS,
+      detail: 'A record with the specified unique fields already exists',
+      errors: [{ message: 'Unique constraint violation', code: 'UNIQUE_CONSTRAINT' }],
+    };
+  }
+  if (prismaCode === 'P2025') {
+    return {
+      status: 404,
+      type: ProblemTypes.NOT_FOUND,
+      code: ErrorCode.NOT_FOUND,
+      detail: 'The requested record was not found',
+    };
+  }
+  return null;
+}
+
+/** Client errors raised by Express itself: malformed JSON, oversized bodies, bad encodings. */
+function fromHttpError(err: Error & { type?: string; status?: number }): MappedError | null {
+  if (err.type === 'entity.parse.failed') {
+    return {
+      status: 400,
+      type: ProblemTypes.BAD_REQUEST,
+      code: 'INVALID_JSON',
+      detail: 'The request body is not valid JSON',
+    };
+  }
+  const status = err.status;
+  if (typeof status !== 'number' || status < 400 || status > 499) {
+    return null;
+  }
+  const { code, message } = defaultsForStatus(status);
+  return { status, type: problemTypeForStatus(status), code, detail: message };
+}
+
+/** Maps errors with a known meaning; anything else is an unexpected failure. */
+function mapKnownError(err: Error): MappedError | null {
+  if (err instanceof AppException) {
+    return {
+      status: err.statusCode,
+      type: err.type,
+      code: err.code,
+      detail: err.detail ?? err.message,
+      instance: err.instance,
+      errors: err.errors,
+    };
+  }
+
+  if (err instanceof AppError) {
+    return {
+      status: err.statusCode,
+      type: problemTypeForStatus(err.statusCode),
+      code: err.code,
+      detail: err.message,
+      details: err.details,
+    };
+  }
+
+  if (err instanceof MulterError) {
+    return fromMulterError(err);
+  }
+
+  switch (err.name) {
+    case 'ZodError': {
+      const issues = (err as Error & {
+        issues?: Array<{ path: Array<string | number>; message: string; code?: string }>;
+      }).issues ?? [];
+      return {
+        status: 400,
+        type: ProblemTypes.VALIDATION_ERROR,
+        code: ErrorCode.VALIDATION_ERROR,
+        detail: 'Validation failed for one or more fields',
+        errors: issues.map((issue) => ({
+          field: issue.path.join('.'),
+          message: issue.message,
+          code: issue.code || 'invalid',
+        })),
+      };
+    }
+    case 'JsonWebTokenError':
+      return {
+        status: 401,
+        type: ProblemTypes.UNAUTHORIZED,
+        code: ErrorCode.INVALID_TOKEN,
+        detail: 'The provided token is invalid',
+      };
+    case 'TokenExpiredError':
+      return {
+        status: 401,
+        type: ProblemTypes.UNAUTHORIZED,
+        code: ErrorCode.TOKEN_EXPIRED,
+        detail: 'The provided token has expired',
+      };
+    case 'PrismaClientKnownRequestError':
+      return fromPrismaError((err as Error & { code?: string }).code);
+    default:
+      break;
+  }
+
+  const stripeType = (err as Error & { type?: string }).type;
+  if (err.name === 'StripeError' || stripeType?.startsWith('Stripe')) {
+    return {
+      status: stripeType === 'card_error' || stripeType === 'invalid_request_error' ? 400 : 502,
+      type: ProblemTypes.SERVICE_UNAVAILABLE,
+      code: ErrorCode.EXTERNAL_SERVICE_ERROR,
+      detail: 'Payment service temporarily unavailable',
+    };
+  }
+
+  return fromHttpError(err);
+}
 
 /**
- * Global error handling middleware
- * Maps standard application errors to RFC 7807 Problem Details format
+ * Global error handling middleware.
+ * Every error leaves the API as `{ code, message, details?, requestId, error }`
+ * plus the RFC 7807 Problem Details members. Only server faults are logged with
+ * a stack trace, and none of that detail reaches clients in production.
  */
 export const errorHandler = (
   err: Error | AppException,
@@ -25,195 +207,33 @@ export const errorHandler = (
   res: Response,
   next: NextFunction
 ): void => {
-  void next;
-
-  // Handle typed AppException instances
-  if (err instanceof AppException) {
-    const problem: ApiProblem = err.toProblem();
-    problem.instance = err.instance || req.originalUrl;
-
-    res.setHeader('Content-Type', 'application/problem+json');
-    res.status(err.statusCode).json(problem);
+  if (res.headersSent) {
+    // The response has started (e.g. an SSE stream); let Express close it.
+    next(err);
     return;
   }
 
-  // Handle Zod validation errors
-  if (err.name === 'ZodError') {
-    const zodError = err as Error & {
-      issues?: Array<{
-        path: Array<string | number>;
-        message: string;
-        code?: string;
-      }>;
-    };
-
-    const fieldErrors: Array<{ field: string; message: string; code: string }> = [];
-    const issues = zodError.issues?.map((issue) => {
-      const field = issue.path.join('.');
-      fieldErrors.push({
-        field,
-        message: issue.message,
-        code: issue.code || 'invalid',
-      });
-      return {
-        path: issue.path,
-        message: issue.message,
-      };
-    }) || [];
-
-    const problem: ApiProblem = {
-      type: ProblemTypes.VALIDATION_ERROR,
-      title: ErrorCode.VALIDATION_ERROR,
-      status: 400,
-      detail: 'Validation failed for one or more fields',
-      instance: req.originalUrl,
-      code: ErrorCode.VALIDATION_ERROR,
-      errors: fieldErrors,
-    };
-
-    res.setHeader('Content-Type', 'application/problem+json');
-    res.status(400).json(problem);
-    return;
+  const mapped = mapKnownError(err);
+  if (!mapped || mapped.status >= 500) {
+    logger.error('Unhandled error', {
+      error: err.message,
+      stack: err.stack,
+      path: req.path,
+      method: req.method,
+      requestId: getRequestId(req, res),
+    });
   }
 
-  // Handle JWT errors
-  if (err.name === 'JsonWebTokenError') {
-    const problem: ApiProblem = {
-      type: ProblemTypes.UNAUTHORIZED,
-      title: ErrorCode.INVALID_TOKEN,
-      status: 401,
-      detail: 'The provided token is invalid',
-      instance: req.originalUrl,
-      code: ErrorCode.INVALID_TOKEN,
-    };
-
-    res.setHeader('Content-Type', 'application/problem+json');
-    res.status(401).json(problem);
-    return;
-  }
-
-  if (err.name === 'TokenExpiredError') {
-    const problem: ApiProblem = {
-      type: ProblemTypes.UNAUTHORIZED,
-      title: ErrorCode.TOKEN_EXPIRED,
-      status: 401,
-      detail: 'The provided token has expired',
-      instance: req.originalUrl,
-      code: ErrorCode.TOKEN_EXPIRED,
-    };
-
-    res.setHeader('Content-Type', 'application/problem+json');
-    res.status(401).json(problem);
-    return;
-  }
-
-  // Handle Prisma known request errors
-  if (err.name === 'PrismaClientKnownRequestError') {
-    const prismaError = err as Error & { code?: string; meta?: Record<string, unknown> };
-
-    if (prismaError.code === 'P2002') {
-      const problem: ApiProblem = {
-        type: ProblemTypes.CONFLICT,
-        title: ErrorCode.ALREADY_EXISTS,
-        status: 409,
-        detail: 'A record with the specified unique fields already exists',
-        instance: req.originalUrl,
-        code: ErrorCode.ALREADY_EXISTS,
-        errors: prismaError.meta
-          ? [
-              {
-                message: 'Unique constraint violation',
-                code: 'UNIQUE_CONSTRAINT',
-              },
-            ]
-          : undefined,
-      };
-
-      res.setHeader('Content-Type', 'application/problem+json');
-      res.status(409).json(problem);
-      return;
-    }
-
-    if (prismaError.code === 'P2025') {
-      const problem: ApiProblem = {
-        type: ProblemTypes.NOT_FOUND,
-        title: ErrorCode.NOT_FOUND,
-        status: 404,
-        detail: 'The requested record was not found',
-        instance: req.originalUrl,
-        code: ErrorCode.NOT_FOUND,
-      };
-
-      res.setHeader('Content-Type', 'application/problem+json');
-      res.status(404).json(problem);
-      return;
-    }
-  }
-
-  // Handle Prisma unknown errors
-  if (err.name === 'PrismaClientUnknownRequestError') {
-    logger.error('Prisma unknown error', { error: err.message, stack: err.stack });
-
-    const problem: ApiProblem = {
-      type: ProblemTypes.INTERNAL_SERVER_ERROR,
-      title: ErrorCode.INTERNAL_SERVER_ERROR,
+  sendProblem(
+    req,
+    res,
+    mapped ?? {
       status: 500,
-      detail:
-        process.env.NODE_ENV === 'production'
-          ? 'An internal error occurred'
-          : 'Database operation failed',
-      instance: req.originalUrl,
+      type: ProblemTypes.INTERNAL_SERVER_ERROR,
       code: ErrorCode.INTERNAL_SERVER_ERROR,
-    };
-
-    res.setHeader('Content-Type', 'application/problem+json');
-    res.status(500).json(problem);
-    return;
-  }
-
-  // Handle Stripe errors (external service)
-  if (err.name === 'StripeError' || (err as Error & { type?: string }).type?.startsWith('Stripe')) {
-    const stripeError = err as Error & { type?: string; message?: string };
-
-    const statusCode =
-      stripeError.type === 'card_error' ? 400 : stripeError.type === 'invalid_request_error' ? 400 : 502;
-
-    const problem: ApiProblem = {
-      type: ProblemTypes.SERVICE_UNAVAILABLE,
-      title: ErrorCode.EXTERNAL_SERVICE_ERROR,
-      status: statusCode,
-      detail: 'Payment service temporarily unavailable',
-      instance: req.originalUrl,
-      code: ErrorCode.EXTERNAL_SERVICE_ERROR,
-    };
-
-    res.setHeader('Content-Type', 'application/problem+json');
-    res.status(statusCode).json(problem);
-    return;
-  }
-
-  // Default: handle unknown errors
-  logger.error('Unhandled error', {
-    error: err.message,
-    stack: err.stack,
-    path: req.path,
-    method: req.method,
-  });
-
-  const problem: ApiProblem = {
-    type: ProblemTypes.INTERNAL_SERVER_ERROR,
-    title: ErrorCode.INTERNAL_SERVER_ERROR,
-    status: 500,
-    detail:
-      process.env.NODE_ENV === 'production'
-        ? 'An unexpected error occurred'
-        : err.message,
-    instance: req.originalUrl,
-    code: ErrorCode.INTERNAL_SERVER_ERROR,
-  };
-
-  res.setHeader('Content-Type', 'application/problem+json');
-  res.status(500).json(problem);
+      detail: err.name.startsWith('PrismaClient') ? 'Database operation failed' : err.message,
+    },
+  );
 };
 
 /**
@@ -232,22 +252,18 @@ export const asyncHandler = (
  * Not found handler for unmatched routes
  */
 export const notFoundHandler = (req: Request, res: Response, _next: NextFunction): void => {
-  const problem: ApiProblem = {
-    type: ProblemTypes.NOT_FOUND,
-    title: ErrorCode.NOT_FOUND,
+  sendProblem(req, res, {
     status: 404,
-    detail: `Cannot ${req.method} ${req.path}`,
-    instance: req.originalUrl,
+    type: ProblemTypes.NOT_FOUND,
     code: ErrorCode.NOT_FOUND,
-  };
-
-  res.setHeader('Content-Type', 'application/problem+json');
-  res.status(404).json(problem);
+    detail: `Cannot ${req.method} ${req.path}`,
+  });
 };
 
 // Export error types for convenience
 export {
   AppException,
+  BadRequestError,
   ValidationError,
   NotFoundError,
   ConflictError,

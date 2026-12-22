@@ -26,7 +26,8 @@ import multisigRouter from './api/routes/multisig.route';
 import sep31Router from './api/routes/sep31.route';
 
 import authRouter from './api/routes/auth.route';
-import { errorHandler } from './api/middleware/error-handler.middleware';
+import { errorHandler, notFoundHandler } from './api/middleware/error-handler.middleware';
+import { requestContextMiddleware } from './api/middleware/request-context.middleware';
 import { metricsMiddleware, connectionTracker } from './api/middleware/metrics.middleware';
 import { securityHeadersMiddleware } from './api/middleware/security-headers.middleware';
 import { sanitizeRequestMiddleware } from './api/middleware/sanitize.middleware';
@@ -306,6 +307,8 @@ const dockerHttpsAgent = withDnsRetry(new http.Agent({ keepAlive: true }));
 app.set('dockerHttpAgent', dockerHttpAgent);
 app.set('dockerHttpsAgent', dockerHttpsAgent);
 app.disable('x-powered-by');
+// First, so every response carries a request id and every error the shared shape.
+app.use(requestContextMiddleware);
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -355,17 +358,19 @@ const corsOptions = {
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['X-Request-Id'],
   optionsSuccessStatus: 200,
 };
 app.use(cors(corsOptions));
 app.use(
   express.json({
+    limit: '100kb',
     verify: (req: Request & { rawBody?: string }, _res: Response, buf: Buffer) => {
       req.rawBody = buf.toString('utf8');
     },
   }),
 );
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(sanitizationMiddleware());
 app.use(sanitizeRequestMiddleware);
 
@@ -737,6 +742,9 @@ app.use('/api/recurring-payments', recurringPaymentsRouter);
 
 // BullMQ queue monitoring dashboard (#362) — admin-only in production
 app.use('/api/queue-dashboard', queueDashboardRouter);
+
+// Unmatched routes answer with the same error shape as everything else.
+app.use(notFoundHandler);
 
 // Sentry error handler must be registered before the custom error handler.
 if (SENTRY_ENABLED) {

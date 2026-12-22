@@ -95,27 +95,46 @@ export const swaggerOptions: swaggerJsdoc.Options = {
         },
         Error: {
           type: 'object',
+          description: 'Body of every error response. See backend/docs/API_ERRORS.md.',
           properties: {
-            status: {
+            code: {
               type: 'string',
-              example: 'error',
+              description: 'Stable identifier to match on',
+              example: 'VALIDATION_ERROR',
             },
             message: {
               type: 'string',
-              description: 'Error message',
+              description: 'Human-readable summary',
             },
-          },
-        },
-        SepError: {
-          type: 'object',
-          description: 'Error body returned by Stellar SEP endpoints',
-          properties: {
+            details: {
+              description: 'Extra information; an array of field issues for validation errors',
+              oneOf: [
+                { type: 'array', items: { $ref: '#/components/schemas/FieldIssue' } },
+                { type: 'object' },
+              ],
+            },
+            requestId: {
+              type: 'string',
+              description: 'Same value as the X-Request-Id response header',
+            },
             error: {
               type: 'string',
-              description: 'Error message',
+              description: 'The failure as a string, as SEP clients expect',
             },
           },
-          required: ['error'],
+          required: ['code', 'message', 'requestId', 'error'],
+        },
+        FieldIssue: {
+          type: 'object',
+          properties: {
+            field: { type: 'string', example: 'pairs.0.sell_asset' },
+            path: { type: 'array', items: { oneOf: [{ type: 'string' }, { type: 'integer' }] } },
+            message: { type: 'string' },
+          },
+          required: ['field', 'path', 'message'],
+        },
+        SepError: {
+          $ref: '#/components/schemas/Error',
         },
         Challenge: {
           type: 'object',

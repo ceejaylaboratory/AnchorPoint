@@ -1,7 +1,12 @@
 import { Router } from 'express';
-import { z } from 'zod';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate.middleware';
+import {
+  sep6DepositQuerySchema,
+  sep6TransactionsQuerySchema,
+  sep6WithdrawQuerySchema,
+  transactionLookupQuerySchema,
+} from '../schemas/sep.schemas';
 import { sepFlowMetricsMiddleware } from '../middleware/sep-flow-metrics.middleware';
 import {
   sep6Info,
@@ -14,78 +19,6 @@ import {
 const router = Router();
 
 router.use(sepFlowMetricsMiddleware('sep6'));
-
-const depositQuerySchema = z
-  .object({
-    asset_code: z.string().min(1, 'asset_code is required'),
-    /** Stellar account that should receive the deposited funds (optional per SEP-6). */
-    account: z.string().optional(),
-    amount: z
-      .string()
-      .regex(/^\d+(\.\d+)?$/, 'amount must be a positive decimal string')
-      .optional(),
-    type: z.enum(['bank_account', 'crypto', 'cash', 'wire', 'mobile_money']).optional(),
-    location_id: z.string().optional(),
-    email_address: z.string().email().optional(),
-    first_name: z.string().optional(),
-    last_name: z.string().optional(),
-    /** Memo value the sender should attach to their Stellar payment. */
-    memo: z.string().optional(),
-    /** Memo type: text (default), id, or hash. */
-    memo_type: z.enum(['text', 'id', 'hash']).optional(),
-    /** URL the anchor should POST status updates to (SEP-6 §4.1). */
-    callback_url: z.string().url().optional(),
-    lang: z.string().optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.memo && data.memo_type === 'id' && !/^\d+$/.test(data.memo)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['memo'],
-        message: 'memo must be a positive integer string when memo_type is id',
-      });
-    }
-    if (data.memo && data.memo_type === 'text' && Buffer.byteLength(data.memo, 'utf8') > 28) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['memo'],
-        message: 'memo must be at most 28 bytes when memo_type is text',
-      });
-    }
-  });
-
-const withdrawQuerySchema = z.object({
-  asset_code: z.string().min(1, 'asset_code is required'),
-  /** Stellar account that is initiating the withdrawal (optional per SEP-6). */
-  account: z.string().optional(),
-  amount: z
-    .string()
-    .regex(/^\d+(\.\d+)?$/, 'amount must be a positive decimal string')
-    .optional(),
-  dest: z.string().min(1, 'dest is required'),
-  dest_extra: z.string().optional(),
-  type: z.enum(['bank_account', 'crypto', 'cash', 'wire', 'mobile_money']).optional(),
-  location_id: z.string().optional(),
-  /** Memo value to attach to withdrawal transaction. */
-  memo: z.string().optional(),
-  memo_type: z.enum(['text', 'id', 'hash']).optional(),
-  /** URL the anchor should POST status updates to (SEP-6 §4.1). */
-  callback_url: z.string().url().optional(),
-  lang: z.string().optional(),
-});
-
-const transactionQuerySchema = z.object({
-  id: z.string().optional(),
-  stellar_transaction_id: z.string().optional(),
-  external_transaction_id: z.string().optional(),
-});
-
-const transactionsQuerySchema = z.object({
-  asset_code: z.string().optional(),
-  limit: z.string().optional(),
-  paging_id: z.string().optional(),
-  no_older_than: z.string().datetime({ offset: true }).optional(),
-});
 
 /**
  * @swagger
@@ -277,7 +210,7 @@ router.get('/info', sep6Info);
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get('/deposit', authMiddleware, validate({ query: depositQuerySchema }), sep6Deposit);
+router.get('/deposit', authMiddleware, validate({ query: sep6DepositQuerySchema }), sep6Deposit);
 
 /**
  * @swagger
@@ -411,7 +344,7 @@ router.get('/deposit', authMiddleware, validate({ query: depositQuerySchema }), 
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get('/withdraw', authMiddleware, validate({ query: withdrawQuerySchema }), sep6Withdraw);
+router.get('/withdraw', authMiddleware, validate({ query: sep6WithdrawQuerySchema }), sep6Withdraw);
 
 /**
  * @swagger
@@ -501,7 +434,7 @@ router.get('/withdraw', authMiddleware, validate({ query: withdrawQuerySchema })
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get('/transaction', authMiddleware, validate({ query: transactionQuerySchema }), sep6GetTransaction);
+router.get('/transaction', authMiddleware, validate({ query: transactionLookupQuerySchema }), sep6GetTransaction);
 
 /**
  * @swagger
@@ -593,6 +526,6 @@ router.get('/transaction', authMiddleware, validate({ query: transactionQuerySch
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get('/transactions', authMiddleware, validate({ query: transactionsQuerySchema }), sep6GetTransactions);
+router.get('/transactions', authMiddleware, validate({ query: sep6TransactionsQuerySchema }), sep6GetTransactions);
 
 export default router;

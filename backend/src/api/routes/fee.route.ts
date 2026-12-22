@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { FeeService } from '../../services/fee.service';
 import { RedisService } from '../../services/redis.service';
+import { validate } from '../middleware/validate.middleware';
+import { feeCalculateQuerySchema, feeEstimateQuerySchema } from '../schemas/payments.schemas';
 import { getFeeStats, estimateFee, calculateAssetFee } from '../controllers/fee.controller';
 
 const router = Router();
@@ -99,7 +101,7 @@ router.get('/stats', (req: Request, res: Response) => {
  *       502:
  *         description: Failed to reach Horizon
  */
-router.get('/estimate', (req: Request, res: Response) => {
+router.get('/estimate', validate({ query: feeEstimateQuerySchema }), (req: Request, res: Response) => {
   return estimateFee(req, res, feeService);
 });
 
@@ -153,7 +155,7 @@ router.get('/estimate', (req: Request, res: Response) => {
  *       400:
  *         description: Invalid parameters or unknown asset
  */
-router.get('/calculate', (req: Request, res: Response) => {
+router.get('/calculate', validate({ query: feeCalculateQuerySchema }), (req: Request, res: Response) => {
   return calculateAssetFee(req, res, feeService);
 });
 

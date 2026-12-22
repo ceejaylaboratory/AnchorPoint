@@ -1,7 +1,8 @@
 import { Router } from "express";
-import { z } from "zod";
 import { authMiddleware } from "../middleware/auth.middleware";
 import { validate } from "../middleware/validate.middleware";
+import { idParams } from "../schemas/common.schemas";
+import { sep31CreateTransactionBodySchema } from "../schemas/sep.schemas";
 import { sepFlowMetricsMiddleware } from "../middleware/sep-flow-metrics.middleware";
 import {
   getInfo,
@@ -12,17 +13,6 @@ import {
 const router = Router();
 
 router.use(sepFlowMetricsMiddleware("sep31"));
-
-// Body schema for POST /sep31/transactions
-const createTransactionBodySchema = z.object({
-  asset_code: z.string().min(1),
-  amount: z.string().min(1),
-  sender_info: z.record(z.string(), z.string()),
-  receiver_info: z.record(z.string(), z.string()),
-  callback: z.string().url().optional(),
-  /** Optional SEP-38 quote ID — validated for existence and expiry in the service layer. */
-  quote_id: z.string().uuid().optional(),
-});
 
 /**
  * @swagger
@@ -144,7 +134,7 @@ router.get("/info", getInfo);
 router.post(
   "/transactions",
   authMiddleware,
-  validate({ body: createTransactionBodySchema }),
+  validate({ body: sep31CreateTransactionBodySchema }),
   createTransaction,
 );
 
@@ -233,6 +223,6 @@ router.post(
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get("/transactions/:id", authMiddleware, getTransaction);
+router.get("/transactions/:id", authMiddleware, validate({ params: idParams() }), getTransaction);
 
 export default router;

@@ -1,6 +1,7 @@
 import request from 'supertest';
 import express, { Request, Response } from 'express';
 import { z } from 'zod';
+import { errorHandler } from './error-handler.middleware';
 import { validate } from './validate.middleware';
 
 const app = express();
@@ -42,12 +43,16 @@ describe('Validate Middleware', () => {
         .post('/test')
         .send({ name: '', age: -5 });
       expect(res.statusCode).toEqual(400);
-      expect(res.body.error).toBeDefined();
-      expect(res.body.error.code).toEqual('VALIDATION_ERROR');
-      expect(res.body.error.message).toEqual('Validation failed');
-      expect(res.body.error.details.issues).toHaveLength(2);
-      expect(res.body.error.details.fields).toHaveProperty('name');
-      expect(res.body.error.details.fields).toHaveProperty('age');
+      expect(res.body).toEqual({
+        code: 'VALIDATION_ERROR',
+        message: 'Validation failed',
+        details: [
+          { field: 'name', path: ['name'], message: expect.any(String) },
+          { field: 'age', path: ['age'], message: expect.any(String) },
+        ],
+        requestId: expect.any(String),
+        error: expect.any(String),
+      });
     });
   });
 
@@ -66,8 +71,8 @@ describe('Validate Middleware', () => {
         .get('/test/not-a-uuid')
         .query({ page: 'abc' });
       expect(res.statusCode).toEqual(400);
-      expect(res.body.error).toBeDefined();
-      expect(res.body.error.code).toEqual('VALIDATION_ERROR');
+      expect(res.body.code).toEqual('VALIDATION_ERROR');
+      expect(res.body.details.length).toBeGreaterThan(0);
     });
   });
 
@@ -86,8 +91,8 @@ describe('Validate Middleware', () => {
         .get('/test/invalid-id')
         .query({ page: '1' });
       expect(res.statusCode).toEqual(400);
-      expect(res.body.error).toBeDefined();
-      expect(res.body.error.code).toEqual('VALIDATION_ERROR');
+      expect(res.body.code).toEqual('VALIDATION_ERROR');
+      expect(res.body.details.length).toBeGreaterThan(0);
     });
 
     it('should return non-200 on missing params when required', async () => {
@@ -109,15 +114,15 @@ describe('Validate Middleware', () => {
       const buggyApp = express();
       buggyApp.use(express.json());
       buggyApp.post('/error', validate({ body: buggySchema.body }), (req, res) => res.send('ok'));
+      buggyApp.use(errorHandler);
       
       const res = await request(buggyApp)
         .post('/error')
         .send({ some: 'data' });
       
       expect(res.statusCode).toEqual(500);
-      expect(res.body.error).toBeDefined();
-      expect(res.body.error.code).toEqual('INTERNAL_SERVER_ERROR');
-      expect(res.body.error.message).toEqual('Internal server error during validation');
+      expect(res.body.code).toEqual('INTERNAL_SERVER_ERROR');
+      expect(res.body.requestId).toEqual(expect.any(String));
     });
   });
 });
