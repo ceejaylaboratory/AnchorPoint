@@ -148,8 +148,9 @@ jobs:
           sarif_file: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}.sarif'
           category: 'trivy-${{ matrix.image }}-${{ matrix.platform_slug }}'
 
-  # Main / tag / manual pushes build and scan BOTH architectures locally with Trivy
-  # BEFORE any production tag (`:${{ github.sha }}`, `:latest`) is promoted to GHCR.
+  # Main / tag / manual pushes build ONE multi-arch OCI layout locally, scan BOTH
+  # architectures with Trivy BEFORE pushing, and promote that exact scanned OCI
+  # index by cryptographic digest via ORAS (zero rebuild, zero TOCTOU divergence).
   publish:
     name: Publish ${{ matrix.image }} (amd64 + arm64)
     if: github.event_name != 'pull_request'
@@ -189,67 +190,77 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # --- Pre-promotion security validation: linux/amd64 ---
-      - name: Build ${{ matrix.image }} (linux/amd64) for pre-promotion security scan
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      # --- Single multi-arch build to local OCI layout (never rebuilt after scan) ---
+      - name: Build ${{ matrix.image }} (amd64 + arm64) once into local OCI layout
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: false
-          tags: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}-amd64
-          outputs: type=docker,dest=/tmp/${{ matrix.image }}-amd64.tar
-          cache-from: type=gha,scope=${{ matrix.image }}-amd64
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-amd64
+          outputs: type=oci,dest=/tmp/${{ matrix.image }}-oci,tar=false
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          provenance: mode=max
+          sbom: true
 
-      - name: Scan ${{ matrix.image }} (linux/amd64) for HIGH/CRITICAL vulnerabilities
+      - name: Extract and verify local OCI index digest and platforms
+        id: oci
+        run: |
+          set -euo pipefail
+          INDEX_DIGEST=$(python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+          idx = json.loads(Path("/tmp/${{ matrix.image }}-oci/index.json").read_text(encoding="utf-8"))
+          manifests = idx.get("manifests") or []
+          if not manifests or not str(manifests[0].get("digest", "")).startswith("sha256:"):
+              sys.exit("Invalid local OCI index.json: missing top-level digest")
+          print(manifests[0]["digest"])
+          PY
+          )
+          echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"
+          HEX="${INDEX_DIGEST#sha256:}"
+          echo "Local OCI index digest: $INDEX_DIGEST"
+          python3 scripts/verify-oci-manifest.py \
+            --input "/tmp/${{ matrix.image }}-oci/blobs/sha256/$HEX" \
+            --require linux/amd64 \
+            --require linux/arm64
+
+      # --- Pre-promotion security validation against the exact local OCI layout ---
+      - name: Scan ${{ matrix.image }} (linux/amd64) in local OCI layout
         id: trivy_amd64
         continue-on-error: true
+        env:
+          TRIVY_PLATFORM: linux/amd64
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: 'v0.77.0'
           scan-type: 'image'
-          input: /tmp/${{ matrix.image }}-amd64.tar
+          input: /tmp/${{ matrix.image }}-oci
           format: 'sarif'
           output: 'trivy-${{ matrix.image }}-amd64.sarif'
           severity: 'HIGH,CRITICAL'
           limit-severities-for-sarif: true
           exit-code: '1'
 
-      - name: Remove amd64 staging tarball
-        if: always()
-        run: rm -f "/tmp/${{ matrix.image }}-amd64.tar"
-
-      # --- Pre-promotion security validation: linux/arm64 ---
-      - name: Build ${{ matrix.image }} (linux/arm64) for pre-promotion security scan
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/arm64
-          push: false
-          tags: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}-arm64
-          outputs: type=docker,dest=/tmp/${{ matrix.image }}-arm64.tar
-          cache-from: type=gha,scope=${{ matrix.image }}-arm64
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-arm64
-
-      - name: Scan ${{ matrix.image }} (linux/arm64) for HIGH/CRITICAL vulnerabilities
+      - name: Scan ${{ matrix.image }} (linux/arm64) in local OCI layout
         id: trivy_arm64
         continue-on-error: true
+        env:
+          TRIVY_PLATFORM: linux/arm64
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: 'v0.77.0'
           scan-type: 'image'
-          input: /tmp/${{ matrix.image }}-arm64.tar
+          input: /tmp/${{ matrix.image }}-oci
           format: 'sarif'
           output: 'trivy-${{ matrix.image }}-arm64.sarif'
           severity: 'HIGH,CRITICAL'
           limit-severities-for-sarif: true
           exit-code: '1'
-
-      - name: Remove arm64 staging tarball
-        if: always()
-        run: rm -f "/tmp/${{ matrix.image }}-arm64.tar"
 
       - name: Upload Trivy SARIF artifacts (amd64 & arm64)
         if: always() && (hashFiles(format('trivy-{0}-amd64.sarif', matrix.image)) != '' || hashFiles(format('trivy-{0}-arm64.sarif', matrix.image)) != '')
@@ -283,11 +294,11 @@ jobs:
             exit 2
           fi
           if [ "${{ steps.trivy_amd64.outcome }}" != "success" ] || [ "${{ steps.trivy_arm64.outcome }}" != "success" ]; then
-            echo "::error::Pre-promotion Trivy scan failed (amd64=${{ steps.trivy_amd64.outcome }}, arm64=${{ steps.trivy_arm64.outcome }}); refusing to push production tags."
+            echo "::error::Pre-promotion Trivy scan failed (amd64=${{ steps.trivy_amd64.outcome }}, arm64=${{ steps.trivy_arm64.outcome }}); refusing to promote OCI index ${{ steps.oci.outputs.digest }}."
             exit 1
           fi
 
-      # --- Promotion only after both amd64 and arm64 pass security scanning ---
+      # --- Zero-rebuild promotion of the exact scanned OCI index digest ---
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -295,27 +306,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.image }} (amd64 + arm64)
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}
-            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:latest
-          cache-from: |
-            type=gha,scope=${{ matrix.image }}-amd64
-            type=gha,scope=${{ matrix.image }}-arm64
-          provenance: mode=max
-          sbom: true
-
-      - name: Verify the published OCI manifest index lists both architectures
+      - name: Promote exact scanned ${{ matrix.image }} OCI index (amd64 + arm64) without rebuilding
         run: |
           set -euo pipefail
-          image="${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:${{ github.sha }}"
-          docker buildx imagetools inspect --raw "$image" | python3 scripts/verify-oci-manifest.py \
+          IMAGE="${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}"
+          DIGEST="${{ steps.oci.outputs.digest }}"
+          oras cp --from-oci-layout "/tmp/${{ matrix.image }}-oci@${DIGEST}" "${IMAGE}:${{ github.sha }}"
+          oras tag "${IMAGE}@${DIGEST}" latest
+
+      - name: Verify published OCI digest parity and both architectures
+        run: |
+          set -euo pipefail
+          IMAGE="${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.image }}"
+          LOCAL_DIGEST="${{ steps.oci.outputs.digest }}"
+          SHA_DIGEST=$(oras resolve "${IMAGE}:${{ github.sha }}")
+          LATEST_DIGEST=$(oras resolve "${IMAGE}:latest")
+          test "$LOCAL_DIGEST" = "$SHA_DIGEST"
+          test "$LOCAL_DIGEST" = "$LATEST_DIGEST"
+          oras manifest fetch "${IMAGE}:${{ github.sha }}" | python3 scripts/verify-oci-manifest.py \
             --require linux/amd64 \
             --require linux/arm64
-          docker buildx imagetools inspect "$image"
+          docker buildx imagetools inspect "${IMAGE}:${{ github.sha }}"
+
+      - name: Clean up local OCI layout
+        if: always()
+        run: rm -rf "/tmp/${{ matrix.image }}-oci"
