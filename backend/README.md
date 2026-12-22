@@ -125,7 +125,7 @@ Supported providers:
 
 Configuration:
 - `KYC_PROVIDER=mock|persona|shufti`
-- `KYC_WEBHOOK_SECRET=<shared secret for webhook signature validation>`
+- `KYC_WEBHOOK_SECRET=<shared secret for webhook signature validation>` (required to receive callbacks, with every provider)
 - `PERSONA_API_KEY=<persona api key>`
 - `PERSONA_API_URL=<optional, defaults to https://withpersona.com/api/v1>`
 - `SHUFTI_CLIENT_ID=<shufti client id>`
@@ -135,7 +135,11 @@ Configuration:
 Webhook endpoint:
 - `POST /sep12/webhook`
 
-Provider webhook updates are validated by signature and then reconciled against either provider reference or account.
+Provider webhook updates must carry a timestamped HMAC-SHA256 signature, described in [docs/WEBHOOK_SIGNATURES.md](docs/WEBHOOK_SIGNATURES.md). Valid updates are reconciled against either provider reference or account.
+
+Documents sent to `PUT /sep12/customer` must be JPEG, PNG or PDF, at most `SEP12_MAX_FILE_SIZE_MB` each and two per request. They are encrypted before they are stored. Each account can make 30 KYC submissions per 15 minutes.
+
+See [docs/API_ERRORS.md](docs/API_ERRORS.md) for the error format and request validation.
 ## Admin Password Reset
 AnchorPoint backend includes a secure password reset flow for admin users.
 

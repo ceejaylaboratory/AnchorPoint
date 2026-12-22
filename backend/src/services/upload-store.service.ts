@@ -397,6 +397,34 @@ export async function decryptDocument(data: Buffer): Promise<Buffer> {
   }
 }
 
+/**
+ * Encrypts a validated document and writes it under a random name, returning the
+ * path. The plain text is never written to disk. Throws {@link UploadStorageError}
+ * when encryption or the write fails.
+ */
+export async function storeDocument(
+  plaintext: Buffer,
+  fieldName: string,
+  extension: string,
+  dir: string = KYC_UPLOAD_DIR
+): Promise<string> {
+  assertNoRawStoragePath(fieldName);
+  const filePath = path.join(dir, `${fieldName}-${randomUUID()}${extension}`);
+  try {
+    const encrypted = await encryptDocument(plaintext);
+    await fs.promises.mkdir(dir, { recursive: true });
+    await writeFileAtomic(filePath, encrypted);
+  } catch (error) {
+    throw new UploadStorageError('storeDocument', error);
+  }
+  return filePath;
+}
+
+/** Best-effort removal of documents whose submission did not go through. */
+export async function discardStoredDocuments(filePaths: string[]): Promise<void> {
+  await Promise.all(filePaths.map((filePath) => fs.promises.rm(filePath, { force: true }).catch(() => undefined)));
+}
+
 /** Encrypts a stored document in place. Already-encrypted files are left untouched. */
 export async function encryptStoredDocument(filePath: string): Promise<boolean> {
   const data = await fs.promises.readFile(filePath);
@@ -448,6 +476,11 @@ async function listDocumentFiles(dir: string): Promise<string[]> {
 
 async function writeFileAtomic(filePath: string, data: Buffer): Promise<void> {
   const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-  await fs.promises.writeFile(tmpPath, data);
-  await fs.promises.rename(tmpPath, filePath);
+  try {
+    await fs.promises.writeFile(tmpPath, data, { mode: 0o600 });
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (error) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
