@@ -24,7 +24,7 @@ jest.mock('../lib/prisma', () => ({
 
 jest.mock('../lib/redis', () => ({
   redis: {
-    lPush: jest.fn().mockResolvedValue(1),
+    lpush: jest.fn().mockResolvedValue(1),
   },
 }));
 

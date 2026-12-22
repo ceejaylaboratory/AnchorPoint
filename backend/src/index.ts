@@ -62,7 +62,6 @@ import contractQueueService from './services/contract-queue.service';
 import { checkMigrationsOnStartup } from './services/migration-check.service';
 import { notifyServerStarted } from './services/startup-notify.service';
 import * as Sentry from '@sentry/node';
-import { httpRequestsTotal } from './utils/metrics';
 
 // Prefer IPv4 for DNS resolution. Docker's embedded DNS can stall on AAAA lookups
 // for container hostnames (stellar-core, soroban-rpc), causing ETIMEDOUT/ENOTFOUND
@@ -95,7 +94,7 @@ function withDnsRetry<T extends http.Agent>(agent: T, maxRetries = 3): T {
     }
 
     let attempt = 0;
-    const attemptConnection = (): void => {
+    const attemptConnection = (): ReturnType<typeof originalCreateConnection> => {
       attempt += 1;
       const socket = originalCreateConnection(options as never, ((err: Error | null, ...rest: unknown[]) => {
         const code = (err as NodeJS.ErrnoException | null)?.code;
@@ -259,7 +258,7 @@ function scrubSentryEvent(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
     event.extra = scrubValue(event.extra) as Record<string, unknown>;
   }
   if (event.contexts) {
-    event.contexts = scrubValue(event.contexts) as Record<string, unknown>;
+    event.contexts = scrubValue(event.contexts) as Sentry.ErrorEvent['contexts'];
   }
   if (event.breadcrumbs) {
     event.breadcrumbs = event.breadcrumbs.map((breadcrumb) => ({
@@ -325,18 +324,6 @@ app.use(
 );
 app.use(securityHeadersMiddleware);
 app.use(tracingMiddleware);
-app.use((req: Request, res: Response, next) => {
-  res.on('finish', () => {
-    const routePath = (req.route?.path as string | undefined) || req.baseUrl || req.path || 'unknown';
-    const statusClass = `${Math.floor(res.statusCode / 100)}xx`;
-    httpRequestsTotal.inc({
-      method: req.method,
-      route: routePath,
-      status_class: statusClass,
-    });
-  });
-  next();
-});
 const PORT = config.PORT;
 
 const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.PRODUCTION_CORS_ORIGINS || '';

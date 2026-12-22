@@ -5,7 +5,15 @@
  * Ensures GDPR compliance by encrypting customer data at rest.
  */
 
-import { Prisma, PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client';
+
+/** Shape of a `$use` middleware; Prisma 6.14+ no longer exports this type. */
+type PrismaMiddleware = (
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  params: { model?: string; action: string; args: any },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  next: (params: { model?: string; action: string; args: any }) => Promise<unknown>,
+) => Promise<unknown>;
 import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
 import logger from '../utils/logger';
 import { getKeyManagementService } from './key-management.service';
@@ -324,7 +332,7 @@ export async function decryptFields<T extends Record<string, unknown>>(
  */
 export function createEncryptionMiddleware(
   fields: readonly string[] = ENCRYPTED_FIELDS
-): Prisma.Middleware {
+): PrismaMiddleware {
   return async (params, next) => {
     const isWrite = ['create', 'update', 'updateMany', 'upsert'].includes(params.action);
 
@@ -360,7 +368,7 @@ export function createEncryptionMiddleware(
 export function createDecryptionMiddleware(
   fields: readonly string[] = ENCRYPTED_FIELDS,
   serviceName?: string
-): Prisma.Middleware {
+): PrismaMiddleware {
   return async (params, next) => {
     const isRead = ['findUnique', 'findFirst', 'findMany', 'aggregate'].includes(params.action);
 
@@ -397,8 +405,12 @@ export function createDecryptionMiddleware(
  * Apply encryption middleware to a Prisma client instance
  */
 export function applyEncryptionMiddleware(prisma: PrismaClient, serviceName?: string): void {
-  prisma.$use(createEncryptionMiddleware());
-  prisma.$use(createDecryptionMiddleware(ENCRYPTED_FIELDS, serviceName));
+  const client = prisma as unknown as { $use?: (middleware: PrismaMiddleware) => void };
+  if (typeof client.$use !== 'function') {
+    throw new Error('This Prisma client does not support $use middleware; PII encryption is not active');
+  }
+  client.$use(createEncryptionMiddleware());
+  client.$use(createDecryptionMiddleware(ENCRYPTED_FIELDS, serviceName));
 }
 
 /**

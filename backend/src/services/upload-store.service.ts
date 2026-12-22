@@ -106,7 +106,6 @@ function signPayload(payload: string): string {
   const secret = process.env.UPLOAD_SIGNING_SECRET || 'dev-upload-signing-secret';
   return createHmac('sha256', secret).update(payload).digest('base64url');
 }
-=======
 
 /**
  * Raised when the object storage provider (e.g. S3) rejects or fails an
@@ -280,6 +279,9 @@ export const uploadStore = {
       throw new SignedUrlError();
     }
     return record;
+  },
+
+  /**
    * Cancel a pending upload. Completed uploads cannot be cancelled; returns
    * false when the record is missing or no longer pending.
    */
