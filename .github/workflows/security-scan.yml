@@ -1,6 +1,7 @@
 name: Secret & Dependency Security Scan
 
-# CI gate for credential leaks (#1666) and root npm workspace advisories (#1823).
+# CI gate for credential leaks (#1666), root npm workspace advisories, and
+# consolidated Trivy filesystem scanning (#1823).
 # Runs on both pull requests and pushes to main so findings are caught before merge
 # and continuously verified on the default branch.
 #
@@ -128,8 +129,9 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
+          cache-dependency-path: 'package-lock.json'
 
       - name: Run root workspace npm audit (HIGH/CRITICAL)
         run: |
@@ -138,53 +140,11 @@ jobs:
           npm audit --audit-level=high --json > npm-audit.json
           audit_rc=$?
           set -e
-          if [ ! -s npm-audit.json ]; then
-            echo "::error::npm audit failed to produce JSON output (exit code $audit_rc)."
-            exit 2
-          fi
-          python3 - <<'PY'
-          import json, os, sys
-          from pathlib import Path
-          try:
-              data = json.loads(Path("npm-audit.json").read_text(encoding="utf-8"))
-          except Exception as exc:
-              print(f"::error::npm audit produced invalid JSON: {exc}", file=sys.stderr)
-              sys.exit(2)
-          if not isinstance(data, dict) or "error" in data:
-              err = data.get("error") if isinstance(data, dict) else "non-object JSON"
-              print(f"::error::npm audit failed due to registry/network/tool error: {err}", file=sys.stderr)
-              sys.exit(2)
-          meta = (data.get("metadata") or {}).get("vulnerabilities")
-          vulns = data.get("vulnerabilities")
-          if not isinstance(meta, dict) or not isinstance(vulns, dict):
-              print("::error::npm audit JSON is incomplete (missing metadata.vulnerabilities or vulnerabilities).", file=sys.stderr)
-              sys.exit(2)
-          high = int(meta.get("high", 0))
-          crit = int(meta.get("critical", 0))
-          mod = int(meta.get("moderate", 0))
-          low = int(meta.get("low", 0))
-          lines = [
-              "### Root Workspace Dependency Audit (`npm audit --audit-level=high`)",
-              "",
-              f"- **Critical:** {crit}",
-              f"- **High:** {high}",
-              f"- **Moderate:** {mod}",
-              f"- **Low:** {low}",
-              "",
-          ]
-          hc = [(k, v) for k, v in vulns.items() if isinstance(v, dict) and str(v.get("severity", "")).lower() in ("high", "critical")]
-          if hc:
-              lines.append("| Package | Severity | Fix Available |")
-              lines.append("| --- | --- | --- |")
-              for name, info in sorted(hc):
-                  lines.append(f"| `{name}` | **{info.get('severity')}** | `{info.get('fixAvailable')}` |")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
-              sf.write("\n".join(lines) + "\n\n")
-          PY
-          if [ "$audit_rc" -ne 0 ]; then
-            echo "::error::npm audit found HIGH or CRITICAL vulnerabilities in the workspace (see step summary and npm-audit.json artifact)."
-            exit 1
-          fi
+          python3 scripts/validate-npm-audit.py \
+            --input npm-audit.json \
+            --audit-exit-code "$audit_rc" \
+            --scope "Root Workspace" \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload npm audit artifact
         if: always() && hashFiles('npm-audit.json') != ''
@@ -193,3 +153,98 @@ jobs:
           name: npm-workspace-audit-report
           path: npm-audit.json
           retention-days: 14
+
+  trivy-fs:
+    name: Trivy filesystem scan (monorepo lockfiles HIGH/CRITICAL)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Runs directly on the clean checkout (no node_modules installed) with Trivy v0.77.0,
+      # which properly parses legacy array-shaped `license` fields in root package-lock.json,
+      # and enables `limit-severities-for-sarif: true` so HIGH,CRITICAL filtering is preserved
+      # instead of being unset by trivy-action's SARIF entrypoint.
+      - name: Run Trivy filesystem vulnerability scan
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: 'v0.77.0'
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln'
+          skip-dirs: 'node_modules,backend/node_modules,dashboard/node_modules,demo/node_modules,tools/mock-server/node_modules'
+          format: 'sarif'
+          output: 'trivy-workspace-fs.sarif'
+          severity: 'HIGH,CRITICAL'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Summarize analyzed lockfiles and SARIF findings
+        if: always() && hashFiles('trivy-workspace-fs.sarif') != ''
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from collections import Counter
+          from pathlib import Path
+
+          sarif = json.loads(Path("trivy-workspace-fs.sarif").read_text(encoding="utf-8"))
+          runs = sarif.get("runs") or []
+          if not runs:
+              print("::error::Trivy SARIF contains no runs.", file=sys.stderr)
+              sys.exit(2)
+          results = runs[0].get("results") or []
+          by_uri = Counter()
+          by_level = Counter()
+          for r in results:
+              by_level[r.get("level", "unknown")] += 1
+              locs = r.get("locations") or []
+              uri = locs[0]["physicalLocation"]["artifactLocation"]["uri"] if locs else "unknown"
+              by_uri[uri] += 1
+
+          lines = [
+              "### Trivy Filesystem Vulnerability Scan (`HIGH,CRITICAL`, `limit-severities-for-sarif: true`)",
+              "",
+              f"- **Total SARIF findings:** {len(results)}",
+              f"- **By SARIF level:** `{dict(by_level)}`",
+              f"- **By analyzed artifact URI:** `{dict(by_uri)}`",
+              "",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write("\n".join(lines) + "\n")
+          print(f"Trivy FS summary: total={len(results)}, levels={dict(by_level)}, uris={dict(by_uri)}")
+          PY
+
+      - name: Upload Trivy SARIF artifact
+        if: always() && hashFiles('trivy-workspace-fs.sarif') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-workspace-fs-sarif
+          path: trivy-workspace-fs.sarif
+          retention-days: 14
+
+      - name: Upload Trivy SARIF to Code Scanning
+        if: >-
+          always() &&
+          hashFiles('trivy-workspace-fs.sarif') != '' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-workspace-fs.sarif'
+          category: 'trivy-workspace-fs'
+
+      - name: Enforce Trivy filesystem gate
+        if: always()
+        run: |
+          if [ ! -s trivy-workspace-fs.sarif ]; then
+            echo "::error::Trivy filesystem scan did not produce trivy-workspace-fs.sarif."
+            exit 2
+          fi
+          if [ "${{ steps.trivy.outcome }}" != "success" ]; then
+            echo "::error::Trivy filesystem scan detected HIGH/CRITICAL vulnerabilities or failed (outcome: ${{ steps.trivy.outcome }})."
+            exit 1
+          fi

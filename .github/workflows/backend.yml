@@ -18,10 +18,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write
-    defaults:
-      run:
-        working-directory: backend
     steps:
       - uses: actions/checkout@v4
 
@@ -32,61 +28,32 @@ jobs:
           cache: 'npm'
           cache-dependency-path: 'package-lock.json'
 
-      - name: Install dependencies
-        run: npm install --ignore-scripts --no-audit
+      - name: Install locked workspace dependencies
+        run: npm ci -w backend --ignore-scripts --no-audit --no-fund
 
-      - name: Run npm audit
-        id: npm_audit
+      # Consolidated Trivy filesystem scanning for the monorepo root package-lock.json
+      # and tools/mock-server/package-lock.json runs in .github/workflows/security-scan.yml
+      # (trivy-fs) so backend/ (which has no standalone lockfile) is not scanned redundantly.
+      - name: Run backend workspace npm audit (HIGH/CRITICAL)
         run: |
+          set -uo pipefail
           set +e
-          npm audit --audit-level=high
-          rc=$?
-          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::npm audit found HIGH or CRITICAL vulnerabilities in backend dependencies (exit $rc)."
-          fi
+          npm audit --workspace=backend --audit-level=high --json > npm-audit-backend.json
+          audit_rc=$?
+          set -e
+          python3 scripts/validate-npm-audit.py \
+            --input npm-audit-backend.json \
+            --audit-exit-code "$audit_rc" \
+            --scope "Backend Workspace" \
+            --summary "$GITHUB_STEP_SUMMARY"
 
-      - name: Run Trivy filesystem scan
-        id: trivy
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: 'fs'
-          scan-ref: 'backend'
-          format: 'sarif'
-          output: 'trivy-backend.sarif'
-          severity: 'HIGH,CRITICAL'
-          exit-code: '1'
-
-      - name: Upload Trivy SARIF artifact
-        if: always() && hashFiles('trivy-backend.sarif') != ''
+      - name: Upload backend npm audit artifact
+        if: always() && hashFiles('npm-audit-backend.json') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: trivy-backend-fs-sarif
-          path: trivy-backend.sarif
+          name: npm-backend-audit-report
+          path: npm-audit-backend.json
           retention-days: 14
-
-      - name: Upload SARIF report
-        if: >-
-          always() &&
-          hashFiles('trivy-backend.sarif') != '' &&
-          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: 'trivy-backend.sarif'
-          category: 'trivy-backend-fs'
-
-      - name: Enforce dependency audit gate
-        if: always()
-        run: |
-          if [ "${{ steps.npm_audit.outputs.exit_code }}" != "0" ]; then
-            echo "::error::Failing audit job because npm audit reported HIGH/CRITICAL vulnerabilities or failed (exit ${{ steps.npm_audit.outputs.exit_code }})."
-            exit 1
-          fi
-          if [ "${{ steps.trivy.outcome }}" != "success" ]; then
-            echo "::error::Failing audit job because Trivy filesystem scan reported HIGH/CRITICAL vulnerabilities or failed (outcome: ${{ steps.trivy.outcome }})."
-            exit 1
-          fi
 
   validate:
     name: Validate Migration Integrity (${{ matrix.db_name }})

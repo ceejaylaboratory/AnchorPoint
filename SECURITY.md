@@ -38,13 +38,16 @@ CI runs automated SAST, dependency, container, and secret gates on pull requests
 and `main` (see [docs/security/CI_SECURITY_TRIAGE.md](docs/security/CI_SECURITY_TRIAGE.md)
 for the complete gate matrix, ownership, and triage workflow):
 
-- **`npm audit --audit-level=high`** in the `audit` jobs of
-  `backend.yml` and `dashboard.yml` fails the build when a dependency has a
-  High or Critical advisory.
-- **Trivy** scans the built container images in `docker.yml` (before push on
-  `main`, and against locally built images on pull requests) and fails on any
-  HIGH or CRITICAL finding. Findings are uploaded as SARIF to the repository's
-  Code Scanning dashboard.
+- **`npm audit --audit-level=high`** in `security-scan.yml` (root monorepo) and in
+  the `audit` jobs of `backend.yml` and `dashboard.yml` (scoped workspaces with locked
+  installs) fails the build when a dependency has a High or Critical advisory or when
+  audit JSON output is incomplete/inconsistent.
+- **Trivy** scans the monorepo lockfiles (`security-scan.yml` `trivy-fs`) and built
+  container images for both `linux/amd64` and `linux/arm64` in `docker.yml` (before
+  pushing production tags on `main`/tags, and against locally built images on pull
+  requests) with `severity: HIGH,CRITICAL` and `limit-severities-for-sarif: true`,
+  failing on any HIGH or CRITICAL finding. Findings are archived as workflow artifacts
+  and uploaded as SARIF to the repository's Code Scanning dashboard when permitted.
 
 ## Vulnerability exception handling
 
@@ -52,9 +55,8 @@ A finding may only be suppressed when no patched version is available and the
 exposure is acceptable. Suppressions are time-boxed and must be reviewed.
 
 - **Trivy (container images and filesystem scans):** add the finding ID (for
-  example `CVE-2024-12345`) to a `.trivyignore` file. Image scans read
-  `.trivyignore` at the repository root; the backend filesystem scan reads
-  `backend/.trivyignore`.
+  example `CVE-2024-12345`) to `.trivyignore` at the repository root (read by
+  both container image scans and the consolidated monorepo filesystem scan).
 - **npm audit:** prefer upgrading via `npm audit fix` or a targeted
   `overrides` entry in `package.json`. If the advisory cannot be remediated,
   document the rationale in the pull request and track an issue to remove the
