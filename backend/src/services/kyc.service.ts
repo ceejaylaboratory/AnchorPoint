@@ -9,6 +9,7 @@ import { config } from "../config/env";
 import { sendKycExpirationWarning } from "./notification.service";
 import logger from "../utils/logger";
 import { decryptPii } from "../utils/pii-encryption";
+import { adminAuditService, systemActor } from './admin-audit.service';
 
 // Re-export for backward compatibility
 export { SUPPORTED_ASSET_CODES as SUPPORTED_ASSETS };
@@ -259,6 +260,13 @@ export const processKycExpirationGracePeriod = async (daysBeforeExpiration: numb
     for (const customer of expiringCustomers) {
       try {
         await updateKycStatus(customer.id, KYCStatus.KYC_EXPIRING_SOON);
+        await adminAuditService.recordConfigChange({
+          action: 'KYC_STATUS_CHANGE',
+          actor: systemActor('kyc-expiry'),
+          targetEntity: `kyc_customer:${customer.id}`,
+          before: { status: customer.status },
+          after: { status: KYCStatus.KYC_EXPIRING_SOON },
+        });
         const renewalUrl = createDepositInteractiveUrl({
           baseUrl: config.INTERACTIVE_URL,
           transactionId: `kyc-renewal-${customer.id}`,

@@ -7,6 +7,7 @@ import { idParams } from '../schemas/common.schemas';
 import { stellarService } from '../../services/stellar.service';
 import { submissionLimiter } from '../middleware/rate-limit.middleware';
 import { emitTxUpdated, emitTransactionStatusUpdate } from '../../lib/socket';
+import adminAuditService from '../../services/admin-audit.service';
 
 
 const router = Router();
@@ -260,6 +261,11 @@ router.post('/submit', authMiddleware, submissionLimiter, validate({ body: submi
 
   try {
     const result = await stellarService.submitTransaction(xdr);
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      targetEntity: `stellar_transaction:${result.hash}`,
+      metadata: { operation: 'submit_xdr', ledger: result.ledger },
+    });
     res.json({
       status: 'success',
       data: {
@@ -334,6 +340,13 @@ router.patch('/:id/status', authMiddleware, validate({ params: idParams(), body:
     const tx = await prisma.transaction.update({
       where: { id },
       data: { status },
+    });
+
+    await adminAuditService.recordRequest(req, {
+      action: 'TRANSACTION_STATUS_UPDATE',
+      targetEntity: `transaction:${id}`,
+      before: { status: existing.status },
+      after: { status: tx.status },
     });
 
     emitTxUpdated({ id: tx.id, status: tx.status, assetCode: tx.assetCode, amount: tx.amount, type: tx.type });

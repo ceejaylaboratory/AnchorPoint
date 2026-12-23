@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { validate } from '../middleware/validate.middleware';
-import { idParams } from '../schemas/common.schemas';
+import { idParams, integerString, optionalString } from '../schemas/common.schemas';
 import { requireRole } from '../middleware/auth.middleware';
 import {
   switchNetworkSchema,
@@ -246,6 +246,7 @@ router.patch('/transactions/:id', requireWriteAccess, validate({ params: idParam
     const { id } = req.params;
     const { status, stellar_transaction_id, external_transaction_id, amount_out, amount_fee } = req.body;
 
+    const previous = await sep31Service.getTransaction(id);
     const updatedTransaction = await sep31Service.updateStatus(id, status, undefined, {
       stellarTxId: stellar_transaction_id,
       externalId: external_transaction_id,
@@ -256,7 +257,19 @@ router.patch('/transactions/:id', requireWriteAccess, validate({ params: idParam
       action: 'ADMIN_TRANSACTION_STATUS_UPDATE',
       actor: getAuditActor(req),
       targetEntity: `transaction:${id}`,
-      after: { status, stellar_transaction_id, external_transaction_id, amount_out, amount_fee },
+      before: previous && {
+        status: previous.status,
+        stellar_transaction_id: previous.stellarTransactionId,
+        external_transaction_id: previous.externalTransactionId,
+        amount_fee: previous.amountFee,
+      },
+      // Only what updateStatus persists; fields left out of the request are unchanged.
+      after: {
+        status,
+        stellar_transaction_id: stellar_transaction_id || previous?.stellarTransactionId,
+        external_transaction_id: external_transaction_id || previous?.externalTransactionId,
+        amount_fee: amount_fee || previous?.amountFee,
+      },
     });
 
     res.json({ message: 'Transaction status updated successfully', transaction: updatedTransaction });
@@ -344,7 +357,7 @@ router.post('/password-reset/request', validate({ body: passwordResetRequestSche
  */
 router.post('/password-reset/confirm', validate({ body: passwordResetConfirmSchema }), async (req: Request, res: Response) => {
   try {
-    await adminPasswordResetService.confirmPasswordReset(
+    const adminId = await adminPasswordResetService.confirmPasswordReset(
       req.body.token,
       req.body.newPassword
     );
@@ -352,7 +365,7 @@ router.post('/password-reset/confirm', validate({ body: passwordResetConfirmSche
     await adminAuditService.recordConfigChange({
       action: 'ADMIN_PASSWORD_RESET_CONFIRM',
       actor: getAuditActor(req),
-      targetEntity: 'admin_password',
+      targetEntity: `admin:${adminId}`,
     });
 
     return res.json({
@@ -527,12 +540,16 @@ router.post('/cache/purge-toml', requireWriteAccess, validate({ body: purgeCache
 });
 
 const auditLogsQuerySchema = z.object({
-  action: z.string().optional(),
-  actorId: z.string().optional(),
+  action: optionalString('action', 64),
+  actorId: optionalString('actorId', 128),
+  targetEntity: optionalString('targetEntity'),
+  requestId: optionalString('requestId', 128),
+  result: z.enum(['success', 'failure'], 'result must be one of success, failure').optional(),
   startDate: z.string().optional(),
   endDate: z.string().optional(),
-  limit: z.string().optional().transform(v => (v ? parseInt(v, 10) : undefined)),
-  offset: z.string().optional().transform(v => (v ? parseInt(v, 10) : undefined)),
+  // Page size is capped at 200 by the service.
+  limit: integerString('limit', { min: 1 }).optional(),
+  offset: integerString('offset', { max: 2_147_483_647 }).optional(),
 });
 
 /**
@@ -559,6 +576,21 @@ const auditLogsQuerySchema = z.object({
  *         name: actorId
  *         schema:
  *           type: string
+ *       - in: query
+ *         name: targetEntity
+ *         schema:
+ *           type: string
+ *         description: Affected entity, e.g. `transaction:42`
+ *       - in: query
+ *         name: requestId
+ *         schema:
+ *           type: string
+ *         description: X-Request-Id of the originating request
+ *       - in: query
+ *         name: result
+ *         schema:
+ *           type: string
+ *           enum: [success, failure]
  *       - in: query
  *         name: startDate
  *         schema:
@@ -592,7 +624,7 @@ router.get(['/audit-log', '/audit-logs'], requireReadAccess, async (req: Request
     });
   }
 
-  const { action, actorId, startDate, endDate, limit, offset } = parsed.data;
+  const { action, startDate, endDate, limit, offset, ...filters } = parsed.data;
   const parsedStartDate = startDate ? new Date(startDate) : undefined;
   const parsedEndDate = endDate ? new Date(endDate) : undefined;
 
@@ -603,11 +635,11 @@ router.get(['/audit-log', '/audit-logs'], requireReadAccess, async (req: Request
   try {
     const result = await adminAuditService.listAuditLogs({
       action: action as AdminAuditAction | undefined,
-      actorId,
+      ...filters,
       startDate: parsedStartDate,
       endDate: parsedEndDate,
-      limit,
-      offset,
+      limit: limit ? Number(limit) : undefined,
+      offset: offset ? Number(offset) : undefined,
     });
 
     res.json({
@@ -622,6 +654,30 @@ router.get(['/audit-log', '/audit-logs'], requireReadAccess, async (req: Request
   } catch (error: any) {
     logger.error('Failed to fetch admin audit logs', { message: error?.message });
     res.status(500).json({ status: 'error', message: 'Failed to fetch audit logs' });
+  }
+});
+
+/**
+ * @swagger
+ * /admin/audit-logs/verify:
+ *   get:
+ *     summary: Recompute the audit log hash chain
+ *     description: Reports the first entry that was altered, removed or reordered, if any.
+ *     tags: [Admin]
+ *     responses:
+ *       200:
+ *         description: Verification result (`valid`, `entries`, `brokenAt`, `headHash`)
+ */
+router.get('/audit-logs/verify', requireReadAccess, async (_req: Request, res: Response) => {
+  try {
+    const status = await adminAuditService.verifyChain();
+    if (!status.valid) {
+      logger.error('Audit log hash chain is broken', { brokenAt: status.brokenAt });
+    }
+    res.json({ status: 'success', data: status });
+  } catch (error: any) {
+    logger.error('Failed to verify audit log chain', { message: error?.message });
+    res.status(500).json({ status: 'error', message: 'Failed to verify audit logs' });
   }
 });
 
@@ -897,7 +953,7 @@ router.post('/fees/schedule', requireWriteAccess, validate({ body: createFeeSche
     });
 
     await adminAuditService.recordConfigChange({
-      action: 'ADMIN_FEE_SCHEDULE_CREATE' as any,
+      action: 'ADMIN_FEE_SCHEDULE_CREATE',
       actor: getAuditActor(req),
       targetEntity: `fee_schedule:${schedule.id}`,
       after: schedule,
@@ -937,7 +993,7 @@ router.post('/fee-schedules', requireWriteAccess, validate({ body: createFeeSche
     });
 
     await adminAuditService.recordConfigChange({
-      action: 'ADMIN_FEE_SCHEDULE_CREATE' as any,
+      action: 'ADMIN_FEE_SCHEDULE_CREATE',
       actor: getAuditActor(req),
       targetEntity: `fee_schedule:${schedule.id}`,
       after: schedule,
