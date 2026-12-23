@@ -70,5 +70,4 @@ describe('ApiKeyService', () => {
     await expect(service.createKey('user1', 'Pro')).rejects.toBeInstanceOf(ApiKeyFormatError);
     expect(prisma.apiKey.create).not.toHaveBeenCalled();
   });
-  });
 });

@@ -1,4 +1,3 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EnvSecretProvider } from './env-secret-provider';
 import { AwsSecretsManagerProvider } from './aws-secrets-manager-provider';
 import { VaultSecretProvider } from './vault-secret-provider';
@@ -45,18 +44,18 @@ describe('EnvSecretProvider', () => {
 // AwsSecretsManagerProvider (mocked SDK)
 // ---------------------------------------------------------------------------
 describe('AwsSecretsManagerProvider', () => {
-  const mockSend = vi.fn();
+  const mockSend = jest.fn();
 
   beforeEach(() => {
-    vi.doMock('@aws-sdk/client-secrets-manager', () => ({
-      SecretsManagerClient: vi.fn(() => ({ send: mockSend })),
-      GetSecretValueCommand: vi.fn((input: unknown) => input),
-    }));
+    jest.doMock('@aws-sdk/client-secrets-manager', () => ({
+      SecretsManagerClient: jest.fn(() => ({ send: mockSend })),
+      GetSecretValueCommand: jest.fn((input: unknown) => input),
+    }), { virtual: true }); // optional dependency, not installed
   });
 
   afterEach(() => {
-    vi.resetAllMocks();
-    vi.resetModules();
+    jest.resetAllMocks();
+    jest.resetModules();
   });
 
   it('returns the SecretString from AWS', async () => {
@@ -112,7 +111,8 @@ describe('AwsSecretsManagerProvider', () => {
     // We need to patch the internals since the AWS SDK import is lazy.
     // Simulate by directly patching the private method.
     const originalGetSecret = provider.getSecret.bind(provider);
-    vi.spyOn(provider as any, 'getSecret').mockImplementationOnce(async (name: string) => {
+    jest.spyOn(provider as any, 'getSecret').mockImplementationOnce(async (...args: unknown[]) => {
+      const name = args[0] as string;
       const c = (provider as any).cache.get(name);
       if (!c || Date.now() >= c.expiresAt) {
         const val = 'new-value';
@@ -141,7 +141,7 @@ describe('VaultSecretProvider', () => {
   const BASE_CONFIG = { vaultAddr: 'http://vault:8200', token: 'test-token' };
 
   it('returns the value key from Vault KV v2 response', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
+    global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ data: { data: { value: 'vault-secret' } } }),
@@ -152,7 +152,7 @@ describe('VaultSecretProvider', () => {
   });
 
   it('caches the secret value', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
+    global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ data: { data: { value: 'cached' } } }),
@@ -167,19 +167,19 @@ describe('VaultSecretProvider', () => {
   });
 
   it('throws on 404', async () => {
-    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 404 }) as any;
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 404 }) as any;
     const provider = new VaultSecretProvider(BASE_CONFIG);
     await expect(provider.getSecret('MISSING')).rejects.toThrow(/not found/i);
   });
 
   it('throws on 403', async () => {
-    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 403 }) as any;
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 403 }) as any;
     const provider = new VaultSecretProvider(BASE_CONFIG);
     await expect(provider.getSecret('FORBIDDEN')).rejects.toThrow(/Permission denied/i);
   });
 
   it('throws when value key is absent in data', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
+    global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ data: { data: { other_key: 'stuff' } } }),
@@ -190,7 +190,7 @@ describe('VaultSecretProvider', () => {
   });
 
   it('getSecretJson returns entire data object', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
+    global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ data: { data: { host: 'db.local', port: 5432 } } }),

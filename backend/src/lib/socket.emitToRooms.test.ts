@@ -1,12 +1,10 @@
 import { emitToRooms } from '../lib/socket';
-import { EventEmitter } from 'events';
 
 describe('Socket.IO emitToRooms', () => {
   let mockIo: any;
 
   beforeEach(() => {
     jest.clearAllMocks();
-    jest.resetModules();
   });
 
   it('should broadcast to multiple rooms with error isolation', () => {
@@ -18,7 +16,7 @@ describe('Socket.IO emitToRooms', () => {
     ]);
     
     mockIo = { 
-      sockets: { adapter: mockAdapter },
+      sockets: { adapter: { rooms: mockAdapter } },
       to: jest.fn().mockReturnThis(),
       emit: jest.fn(),
     };
@@ -39,7 +37,7 @@ describe('Socket.IO emitToRooms', () => {
     ]);
     
     mockIo = { 
-      sockets: { adapter: mockAdapter },
+      sockets: { adapter: { rooms: mockAdapter } },
       to: jest.fn().mockReturnThis(),
       emit: jest.fn(),
     };
@@ -72,7 +70,7 @@ describe('Socket.IO emitToRooms', () => {
     
     let emitCallCount = 0;
     mockIo = { 
-      sockets: { adapter: mockAdapter },
+      sockets: { adapter: { rooms: mockAdapter } },
       to: jest.fn().mockImplementation(function() {
         return {
           emit: () => {

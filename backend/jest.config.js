@@ -2,6 +2,11 @@
 module.exports = {
   preset: "ts-jest",
   testEnvironment: "node",
+  // Transpile only: type errors are caught once for the whole project by
+  // `npm run typecheck` instead of being re-checked by every jest worker.
+  transform: {
+    "^.+\\.tsx?$": ["ts-jest", { isolatedModules: true }],
+  },
   roots: ["<rootDir>/src"],
   testMatch: [
     "<rootDir>/src/**/*.test.ts",

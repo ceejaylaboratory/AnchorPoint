@@ -4,7 +4,7 @@ import prisma from '../lib/prisma';
 
 jest.mock('../lib/prisma', () => ({
   transaction: {
-    update: jest.fn(),
+    updateMany: jest.fn(),
     findMany: jest.fn(),
   },
 }));
@@ -23,10 +23,7 @@ describe('Sep24Worker', () => {
 
   describe('processDepositClaimable', () => {
     it('should update transaction status and notify claimable balance', async () => {
-      (prisma.transaction.update as jest.Mock).mockResolvedValueOnce({
-        id: 'tx-123',
-        status: 'PENDING_EXTERNAL',
-      });
+      (prisma.transaction.updateMany as jest.Mock).mockResolvedValueOnce({ count: 1 });
 
       (Sep24Service.notifyClaimableBalance as jest.Mock).mockResolvedValueOnce({
         delivered: true,
@@ -41,8 +38,8 @@ describe('Sep24Worker', () => {
       );
 
       expect(result).toBe(true);
-      expect(prisma.transaction.update).toHaveBeenCalledWith({
-        where: { id: 'tx-123' },
+      expect(prisma.transaction.updateMany).toHaveBeenCalledWith({
+        where: { id: 'tx-123', status: { notIn: ['PENDING_EXTERNAL', 'COMPLETED', 'ERROR'] } },
         data: { status: 'PENDING_EXTERNAL' },
       });
       expect(Sep24Service.notifyClaimableBalance).toHaveBeenCalledWith(
@@ -53,10 +50,7 @@ describe('Sep24Worker', () => {
     });
 
     it('should return false if notification fails', async () => {
-      (prisma.transaction.update as jest.Mock).mockResolvedValueOnce({
-        id: 'tx-123',
-        status: 'PENDING_EXTERNAL',
-      });
+      (prisma.transaction.updateMany as jest.Mock).mockResolvedValueOnce({ count: 1 });
 
       (Sep24Service.notifyClaimableBalance as jest.Mock).mockRejectedValueOnce(
         new Error('Delivery error')

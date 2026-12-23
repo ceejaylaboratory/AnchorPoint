@@ -1,10 +1,9 @@
 import cron, { ScheduledTask } from 'node-cron';
-import crypto from 'crypto';
+import BigNumber from 'bignumber.js';
 import prisma from '../lib/prisma';
 import { stellarService } from '../services/stellar.service';
 import { metricsService } from '../services/metrics.service';
-import { alertEmailService } from '../services/alert-email.service';
-import { config } from '../config/env';
+import { config as env } from '../config/env';
 import logger from '../utils/logger';
 
 /**
@@ -22,6 +21,9 @@ export interface ReconciliationConfig {
   /** Anchor distribution account public key */
   distributionAccount?: string;
 }
+
+/** Converts a decimal asset amount (7 places, as Horizon reports it) to stroops. */
+const toStroops = (amount: string): string => new BigNumber(amount).shiftedBy(7).toFixed(0);
 
 interface BalanceComparison {
   assetCode: string;
@@ -59,8 +61,8 @@ export class ReconciliationWorker {
       schedule: config.schedule ?? '0 * * * *', // Every hour
       precisionThreshold: config.precisionThreshold ?? 0.001,
       absoluteThresholdStroops: config.absoluteThresholdStroops ?? 1000, // 0.00001 XLM
-      issuingAccount: config.issuingAccount ?? config.STELLAR_ISSUING_ACCOUNT ?? '',
-      distributionAccount: config.distributionAccount ?? config.STELLAR_DISTRIBUTION_ACCOUNT ?? '',
+      issuingAccount: config.issuingAccount ?? env.STELLAR_ISSUING_ACCOUNT ?? '',
+      distributionAccount: config.distributionAccount ?? env.STELLAR_DISTRIBUTION_ACCOUNT ?? '',
     };
   }
 
@@ -222,14 +224,14 @@ export class ReconciliationWorker {
       const account = await server.accounts().account(this.config.distributionAccount);
       
       if (assetCode === 'XLM') {
-        return account.balances.find((b: any) => b.asset_type === 'native')?.balance ?? '0';
+        return toStroops(account.balances.find((b: any) => b.asset_type === 'native')?.balance ?? '0');
       }
 
       const balance = account.balances.find(
         (b: any) => b.asset_code === assetCode && b.asset_issuer === this.config.issuingAccount
       );
       
-      return balance?.balance ?? '0';
+      return toStroops(balance?.balance ?? '0');
     } catch (error) {
       logger.error('[Reconciliation] Failed to fetch on-chain balance', {
         assetCode,
@@ -243,17 +245,14 @@ export class ReconciliationWorker {
    * Get off-chain settled transaction balance from database
    */
   private async getOffChainBalance(assetCode: string): Promise<string> {
-    const result = await prisma.transaction.aggregate({
-      where: {
-        assetCode,
-        status: 'completed',
-      },
-      _sum: {
-        amount: true,
-      },
-    });
+    // `amount` is a decimal string column, so Prisma's _sum cannot be used.
+    const rows = await prisma.$queryRaw<Array<{ total: string }>>`
+      SELECT COALESCE(SUM(CAST("amount" AS NUMERIC)), 0)::text AS total
+      FROM "Transaction"
+      WHERE "assetCode" = ${assetCode} AND "status" = 'completed'
+    `;
 
-    return result._sum.amount ?? '0';
+    return toStroops(rows[0]?.total ?? '0');
   }
 
   /**
@@ -319,7 +318,7 @@ ${mismatches.map(m => `<li>${m.assetCode}: on-chain=${m.onChainBalance}, off-cha
       `.trim(),
     };
 
-    const recipients = config.ALERT_RECIPIENTS ?? '';
+    const recipients = process.env.ALERT_EMAIL_RECIPIENTS ?? '';
     if (recipients) {
       try {
         // Using alert email service - adjust based on actual implementation

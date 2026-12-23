@@ -6,7 +6,7 @@ import { stellarService } from '../stellar.service';
 jest.mock('../../lib/redis', () => ({
   redis: {
     get: jest.fn(),
-    setEx: jest.fn(),
+    setex: jest.fn(),
   },
 }));
 
@@ -23,6 +23,7 @@ jest.mock('../../config/env', () => ({
 }));
 
 jest.mock('../../utils/logger', () => ({
+  __esModule: true,
   default: {
     debug: jest.fn(),
     info: jest.fn(),
@@ -85,7 +86,7 @@ describe('DynamicFeeService', () => {
       const urgentFee = await service.getRecommendedFee(true);
 
       expect(urgentFee.fee).toBeGreaterThanOrEqual(normalFee.fee);
-      expect(urgentFee.level).toBe('high');
+      expect(urgentFee.level).toBe('urgent'); // 5x the base fee
     });
 
     it('should apply fee cap to prevent unbounded fees', async () => {
@@ -114,23 +115,13 @@ describe('DynamicFeeService', () => {
 
   describe('getFeeStats', () => {
     it('should fetch fresh fee stats from Horizon', async () => {
-      const mockFeeStats = {
-        last_ledger: 100,
-        last_ledger_base_fee_in_stroops: 100,
-        fee_charged_max: 500,
-        fee_charged_min: 100,
-        fee_charged_mode: 100,
-        max_fee_max: 1000,
-        max_fee_min: 100,
-        max_fee_mode: 200,
-        operation_fee_stats: [
-          { percentile: 'p50', max: 150, min: 100, mode: 100 },
-        ],
-      };
-
+      const distribution = { max: '500', min: '100', mode: '100', p50: '150', p90: '300', p99: '500' };
       const mockServer = {
-        feeStats: jest.fn().mockReturnValue({
-          call: jest.fn().mockResolvedValue(mockFeeStats),
+        feeStats: jest.fn().mockResolvedValue({
+          last_ledger: '100',
+          last_ledger_base_fee: '100',
+          fee_charged: distribution,
+          max_fee: distribution,
         }),
       };
       (stellarService.getHorizonServer as jest.Mock).mockReturnValue(mockServer);
@@ -140,7 +131,8 @@ describe('DynamicFeeService', () => {
 
       expect(feeStats).not.toBeNull();
       expect(feeStats?.lastLedger).toBe(100);
-      expect(redis.setEx).toHaveBeenCalled();
+      expect(feeStats?.operationFeeStats).toContainEqual({ percentile: 'p90', max: 300, min: 300, mode: 300 });
+      expect(redis.setex).toHaveBeenCalled();
     });
 
     it('should return cached data when available and not forcing refresh', async () => {

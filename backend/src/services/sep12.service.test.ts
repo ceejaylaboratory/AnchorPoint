@@ -11,7 +11,10 @@ const prismaMock = {
 
 jest.mock('../lib/prisma', () => ({
   __esModule: true,
-  default: prismaMock,
+  // Getter: the factory runs before prismaMock is initialised.
+  get default() {
+    return prismaMock;
+  },
 }));
 
 jest.mock('../utils/logger', () => ({

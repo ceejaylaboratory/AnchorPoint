@@ -110,7 +110,8 @@ describe('Worker Graceful Shutdown Handler', () => {
 
   it('times out after 15 seconds if worker close hangs', async () => {
     // Worker close never resolves (simulating stuck active job)
-    mockWorker.close.mockImplementation(() => new Promise(() => {}));
+    // unless it is forced.
+    mockWorker.close.mockImplementation((force?: boolean) => (force ? Promise.resolve() : new Promise(() => {})));
 
     const exitSpy = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
 
@@ -124,7 +125,7 @@ describe('Worker Graceful Shutdown Handler', () => {
     const shutdownPromise = handler('SIGTERM');
 
     // Advance timers past the 15-second grace window
-    jest.advanceTimersByTime(15000);
+    await jest.advanceTimersByTimeAsync(15000);
 
     expect(logger.error).toHaveBeenCalledWith(
       expect.stringContaining('Graceful shutdown timed out after 15000ms for HangingWorker. Forcing exit.')

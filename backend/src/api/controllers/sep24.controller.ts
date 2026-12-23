@@ -4,7 +4,7 @@ import cron from 'node-cron';
 import logger from '../../utils/logger';
 
 // Supported assets for SEP-24 transactions
-const SUPPORTED_ASSETS = ['USDC', 'USD', 'BTC', 'ETA'];
+const SUPPORTED_ASSETS = ['USDC', 'USD', 'BTC', 'ETH'];
 
 // Session expiry: 15 minutes (SEP-24 interactive sessions must be short-lived)
 export const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes in milliseconds

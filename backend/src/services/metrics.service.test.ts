@@ -233,6 +233,8 @@ describe('MetricsService SEP transaction completion duration (#1600)', () => {
   });
 
   it('uses financial-flow bucket boundaries (10, 30, 60, 120, 300, 600, 1800)', async () => {
+    // Labelled histograms emit no buckets until something is observed.
+    metricsService.observeSepTransactionCompletionDuration('sep24', 'USDC', 'completed', 1);
     const metrics = await metricsService.getMetrics();
     for (const bucket of [10, 30, 60, 120, 300, 600, 1800]) {
       expect(metrics).toContain(`sep_transaction_duration_seconds_bucket{le="${bucket}"`);

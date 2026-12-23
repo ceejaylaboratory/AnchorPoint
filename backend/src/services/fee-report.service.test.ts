@@ -89,7 +89,7 @@ jest.mock('../config/queue', () => ({
 // Retrieve the mock prisma instance via require() after hoisting completes.
 const getPrismaMock = () =>
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  (require('../lib/prisma') as { default: typeof import('../lib/prisma').default }).default as {
+  (require('../lib/prisma') as { default: typeof import('../lib/prisma').default }).default as unknown as {
     transaction: { findMany: jest.Mock };
     feeReport: { create: jest.Mock; findMany: jest.Mock };
   };

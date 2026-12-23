@@ -2,7 +2,12 @@ import { queueKycDocumentDeletion, permanentlyDeleteKycDocuments } from '../work
 import prisma from '../lib/prisma';
 import { deleteFile } from '../services/storage-provider.service';
 
-jest.mock('../lib/prisma');
+jest.mock('../lib/prisma', () => ({
+  __esModule: true,
+  default: {
+    uploadRecord: { updateMany: jest.fn(), findMany: jest.fn(), delete: jest.fn() },
+  },
+}));
 jest.mock('../services/storage-provider.service');
 
 describe('KYC Expiry Scheduler', () => {
