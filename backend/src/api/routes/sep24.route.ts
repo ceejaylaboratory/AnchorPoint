@@ -27,6 +27,7 @@ import { RedisService } from '../../services/redis.service';
 import { redis } from '../../lib/redis';
 import { emitTransactionStatusUpdate } from '../../lib/socket';
 import { metricsService } from '../../services/metrics.service';
+import adminAuditService from '../../services/admin-audit.service';
 
 const router = Router();
 
@@ -704,6 +705,13 @@ router.patch('/transactions/:id/status', validate({ params: z.object({ id: resou
         status: status.toUpperCase(),
         ...(effectiveClaimableBalanceId ? { claimableBalanceId: effectiveClaimableBalanceId } : {}),
       },
+    });
+    await adminAuditService.recordRequest(req, {
+      action: 'TRANSACTION_STATUS_UPDATE',
+      targetEntity: `transaction:${id}`,
+      after: { status: updatedTransaction.status },
+      // Reported by the caller, not read from the transaction.
+      metadata: { flow: 'sep24', reportedPreviousStatus: previous_status ?? null },
     });
     if (updatedTransaction?.userId) {
       emitTransactionStatusUpdate(updatedTransaction.userId, {

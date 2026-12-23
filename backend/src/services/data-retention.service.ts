@@ -1,6 +1,7 @@
 import prisma from '../lib/prisma';
 import { storageProvider } from './storage-provider.service';
 import logger from '../utils/logger';
+import { adminAuditService, systemActor } from './admin-audit.service';
 
 /** Legal retention period for soft-deleted customer records before permanent purge (#1197). */
 export const KYC_RETENTION_YEARS = 7;
@@ -38,6 +39,14 @@ export const purgeSoftDeletedKycCustomers = async (
   const { count } = await prisma.kycCustomer.deleteMany({
     where: { deletedAt: { not: null, lt: getRetentionCutoff(now, retentionYears) } },
   });
+  if (count > 0) {
+    await adminAuditService.recordConfigChange({
+      action: 'KYC_CUSTOMER_PURGE',
+      actor: systemActor('data-retention'),
+      targetEntity: 'kyc_customer',
+      metadata: { count },
+    });
+  }
   return count;
 };
 

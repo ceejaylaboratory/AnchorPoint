@@ -3,6 +3,7 @@ import { AuthRequest } from "../middleware/auth.middleware";
 import { ApiKeyFormatError, ApiKeyService } from "../../services/api-key.service";
 import { Tier } from "../../services/tier-config.service";
 import prisma from "../../lib/prisma";
+import adminAuditService from '../../services/admin-audit.service';
 
 const VALID_TIERS: Tier[] = ["Free", "Pro", "Enterprise"];
 
@@ -29,6 +30,11 @@ export const createKey =
 
     try {
       const record = await apiKeyService.createKey(user.id, tier as Tier);
+      await adminAuditService.recordRequest(req, {
+        action: "API_KEY_CREATE",
+        targetEntity: `api_key:${record.id}`,
+        after: { tier: record.tier, isActive: record.isActive },
+      });
       return res.status(201).json(record);
     } catch (err) {
       if (err instanceof ApiKeyFormatError) {
@@ -61,6 +67,12 @@ export const revokeKey =
     const success = await apiKeyService.revokeKey(req.params.id, user.id);
     if (!success) return res.status(403).json({ error: "Forbidden" });
 
+    await adminAuditService.recordRequest(req, {
+      action: "API_KEY_REVOKE",
+      targetEntity: `api_key:${req.params.id}`,
+      after: { isActive: false },
+    });
+
     return res.status(204).send();
   };
 
@@ -77,6 +89,11 @@ export const rotateKeyHandler =
 
     try {
       const result = await apiKeyService.rotateKey(user.id, keyId, overlapDays ?? 7);
+      await adminAuditService.recordRequest(req, {
+        action: "API_KEY_ROTATE",
+        targetEntity: `api_key:${keyId}`,
+        metadata: { newKeyId: result.newKey.id, oldKeyExpiresAt: result.oldKeyExpiresAt },
+      });
       return res.status(200).json(result);
     } catch (err: any) {
       if (err instanceof ApiKeyFormatError) {

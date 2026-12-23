@@ -2,33 +2,8 @@ import { Request, Response } from 'express';
 import { ZodError } from 'zod';
 import { getRequestId, validationErrorBody } from '../../utils/api-error';
 import configService from '../../services/config.service';
-import adminAuditService, { AdminAuditAction, AuditActor } from '../../services/admin-audit.service';
+import adminAuditService, { AdminAuditAction, getAuditActor } from '../../services/admin-audit.service';
 import logger from '../../utils/logger';
-
-/**
- * Derives the acting administrator from the request. Falls back gracefully
- * when the request has not been augmented with an authenticated identity.
- */
-function getActor(req: Request): AuditActor {
-  const authed = req as Request & {
-    admin?: { id?: string; email?: string };
-    user?: { id?: string; email?: string };
-    apiKey?: { id?: string; label?: string };
-  };
-
-  const identity = authed.admin ?? authed.user;
-  const forwardedFor = req.headers['x-forwarded-for'];
-  const ip = Array.isArray(forwardedFor)
-    ? forwardedFor[0]
-    : forwardedFor?.split(',')[0]?.trim() || req.ip;
-
-  return {
-    id: identity?.id ?? authed.apiKey?.id ?? null,
-    email: identity?.email ?? authed.apiKey?.label ?? null,
-    ip: ip ?? null,
-    userAgent: req.headers['user-agent'] ?? null,
-  };
-}
 
 export const getConfig = async (req: Request, res: Response) => {
   try {
@@ -74,7 +49,7 @@ export const getHistory = async (req: Request, res: Response) => {
 export const updateConfig = async (req: Request, res: Response) => {
   try {
     const newConfig = req.body;
-    const result = await configService.updateConfig(newConfig, getActor(req));
+    const result = await configService.updateConfig(newConfig, getAuditActor(req));
     res.json({
       status: 'success',
       message: 'Configuration updated successfully',
@@ -92,7 +67,7 @@ export const updateConfig = async (req: Request, res: Response) => {
 
 export const updateUiConfig = async (req: Request, res: Response) => {
   try {
-    const result = await configService.updateUiConfig(req.body, getActor(req));
+    const result = await configService.updateUiConfig(req.body, getAuditActor(req));
     res.json({
       status: 'success',
       message: 'UI configuration updated successfully',
@@ -118,7 +93,7 @@ export const rollbackConfig = async (req: Request, res: Response) => {
       return res.status(400).json({ status: 'error', message: 'Invalid version number' });
     }
 
-    const result = await configService.rollbackToVersion(version, getActor(req));
+    const result = await configService.rollbackToVersion(version, getAuditActor(req));
     res.json({
       status: 'success',
       message: `Configuration rolled back to version ${version}`,

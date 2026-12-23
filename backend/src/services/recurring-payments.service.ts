@@ -7,6 +7,7 @@ import { BatchPaymentService } from './batch-payment.service';
 import { BatchErrorType, BatchPaymentError } from './batch-payment.types';
 import { config } from '../config/env';
 import { notificationService } from './notification.service';
+import { adminAuditService, systemActor } from './admin-audit.service';
 
 export type RecurringPaymentScheduleInput = {
   destination: string;
@@ -555,6 +556,20 @@ export class RecurringPaymentsService {
             },
           ],
           sourceSecretKey,
+        });
+
+        // Recorded first: the funds have moved even if the bookkeeping below fails.
+        await adminAuditService.recordConfigChange({
+          action: 'RECURRING_PAYMENT_EXECUTE',
+          actor: systemActor('recurring-payments'),
+          targetEntity: `recurring_payment:${schedule.id}`,
+          metadata: {
+            runId: run.id,
+            destination: schedule.destination,
+            assetCode: schedule.assetCode,
+            amount: schedule.amount,
+            stellarTxId: result.transactionHash,
+          },
         });
 
         const nextRunAt = this.computeNextRunAt(schedule.cron, now);
