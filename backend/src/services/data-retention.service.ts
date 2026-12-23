@@ -5,6 +5,32 @@ import logger from '../utils/logger';
 /** Legal retention period for soft-deleted customer records before permanent purge (#1197). */
 export const KYC_RETENTION_YEARS = 7;
 
+/** Env-driven retention periods (in days) for PII categories (#1756). */
+export interface PiiRetentionPolicy {
+  kycDays: number;
+  logDays: number;
+  sessionDays: number;
+  txMetadataDays: number;
+}
+
+const parseRetentionDays = (raw: string | undefined, fallback: number): number => {
+  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+export const getPiiRetentionPolicy = (): PiiRetentionPolicy => ({
+  kycDays: parseRetentionDays(process.env.PII_RETENTION_KYC_DAYS, KYC_RETENTION_YEARS * 365),
+  logDays: parseRetentionDays(process.env.PII_RETENTION_LOG_DAYS, 90),
+  sessionDays: parseRetentionDays(process.env.PII_RETENTION_SESSION_DAYS, 30),
+  txMetadataDays: parseRetentionDays(process.env.PII_RETENTION_TX_METADATA_DAYS, 365),
+});
+
+export const getDaysCutoff = (days: number, now: Date = new Date()): Date => {
+  const cutoff = new Date(now);
+  cutoff.setDate(cutoff.getDate() - days);
+  return cutoff;
+};
+
 /** Queue key for KYC document purge jobs */
 const KYC_DOCUMENT_PURGE_QUEUE = 'kyc_document_purge';
 
@@ -96,4 +122,63 @@ export const processKycDocumentPurgeQueue = async (): Promise<number> => {
   }
 
   return processed;
+};
+
+export interface PiiRetentionSummary {
+  kycPurged: number;
+  documentsPurged: number;
+  sessionsPurged: number;
+  txAnonymized: number;
+}
+
+/**
+ * Anonymizes PII metadata on transactions past the configured retention cutoff
+ * while preserving financial audit records (amount, asset, status, timestamps).
+ */
+export const anonymizeExpiredTransactionPii = async (
+  now: Date = new Date(),
+  policy: PiiRetentionPolicy = getPiiRetentionPolicy(),
+): Promise<number> => {
+  const cutoff = getDaysCutoff(policy.txMetadataDays, now);
+  const { count } = await (prisma as any).transaction.updateMany({
+    where: {
+      createdAt: { lt: cutoff },
+      memo: { not: null },
+    },
+    data: { memo: null },
+  });
+  return count;
+};
+
+/**
+ * Idempotent PII retention and deletion workflow (#1756).
+ * Safe to invoke repeatedly; preserves financial audit records while removing expired PII.
+ */
+export const runPiiRetentionWorkflow = async (now: Date = new Date()): Promise<PiiRetentionSummary> => {
+  const policy = getPiiRetentionPolicy();
+  const kycPurged = await purgeSoftDeletedKycCustomers(now, Math.max(1, Math.floor(policy.kycDays / 365)));
+  const documentsPurged = await processKycDocumentPurgeQueue();
+
+  const sessionCutoff = getDaysCutoff(policy.sessionDays, now);
+  let sessionsPurged = 0;
+  if ((prisma as any).session?.deleteMany) {
+    const res = await (prisma as any).session.deleteMany({
+      where: { expiresAt: { lt: sessionCutoff } },
+    });
+    sessionsPurged = res.count ?? 0;
+  }
+
+  let txAnonymized = 0;
+  if ((prisma as any).transaction?.updateMany) {
+    txAnonymized = await anonymizeExpiredTransactionPii(now, policy);
+  }
+
+  logger.info('PII retention workflow completed', {
+    kycPurged,
+    documentsPurged,
+    sessionsPurged,
+    txAnonymized,
+  });
+
+  return { kycPurged, documentsPurged, sessionsPurged, txAnonymized };
 };

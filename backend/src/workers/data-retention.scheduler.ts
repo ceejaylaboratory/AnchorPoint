@@ -1,10 +1,10 @@
 import cron, { ScheduledTask } from 'node-cron';
-import { purgeSoftDeletedKycCustomers } from '../services/data-retention.service';
+import { runPiiRetentionWorkflow } from '../services/data-retention.service';
 import logger from '../utils/logger';
 
 /**
- * Daily job that permanently purges soft-deleted KYC customer records once
- * they are past the legal retention period (#1197).
+ * Daily job that executes the idempotent PII retention and deletion workflow
+ * once records are past their configured retention periods (#1197, #1756).
  */
 export class DataRetentionScheduler {
   private task: ScheduledTask | null = null;
@@ -12,9 +12,9 @@ export class DataRetentionScheduler {
   start(): void {
     this.task = cron.schedule('0 3 * * *', async () => {
       try {
-        const purgedCount = await purgeSoftDeletedKycCustomers();
-        if (purgedCount > 0) {
-          logger.info(`Purged ${purgedCount} soft-deleted KYC customers past the retention period`);
+        const summary = await runPiiRetentionWorkflow();
+        if (summary.kycPurged > 0 || summary.documentsPurged > 0 || summary.txAnonymized > 0) {
+          logger.info('Data retention workflow purged expired PII', summary);
         }
       } catch (error) {
         logger.error('Failed to run data retention purge task', {
