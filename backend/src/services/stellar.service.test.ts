@@ -9,6 +9,14 @@ jest.mock('../lib/prisma', () => ({
   default: { transaction: { update: jest.fn().mockResolvedValue({}) } },
 }));
 
+jest.mock('../lib/redis', () => ({
+  redlock: {
+    acquire: jest.fn().mockResolvedValue({}),
+    extend: jest.fn().mockResolvedValue({}),
+    release: jest.fn().mockResolvedValue(undefined),
+  },
+}));
+
 // Mock Stellar SDK
 jest.mock('@stellar/stellar-sdk', () => {
   const original = jest.requireActual('@stellar/stellar-sdk');
@@ -153,7 +161,7 @@ describe('StellarService', () => {
       hash: jest.fn().mockReturnValue(Buffer.from('tx-hash')),
     };
     (StellarSdk.TransactionBuilder.fromXDR as jest.Mock).mockReturnValue(mockTx);
-    (StellarSdk.TransactionBuilder.buildFeeBumpTransaction as jest.Mock).mockReturnValue({ hash: 'bumped' });
+    (StellarSdk.TransactionBuilder.buildFeeBumpTransaction as jest.Mock).mockReturnValue({ innerTransaction: mockTx });
     (StellarSdk as any).__mockHorizonServer.submitTransaction.mockResolvedValue({ hash: 'bumped', ledger: 789 });
 
     await stellarService.submitTransaction('mock-xdr');
@@ -227,17 +235,8 @@ describe('StellarService.sendPaymentWithClaimableFallback', () => {
   });
 
   it('uses Payment when recipient has a trustline', async () => {
-    // loadAccount for sender (first call) has no balances;
-    // loadAccount for recipient (second call) has the trustline
+    // The recipient's trustline is checked before the sender is loaded
     mockServer.loadAccount
-      .mockResolvedValueOnce({
-        id: 'G_SENDER',
-        sequence: '1',
-        balances: [],
-        signers: [],
-        thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 },
-        incrementSequenceNumber: jest.fn(),
-      })
       .mockResolvedValueOnce({
         id: RECIPIENT,
         balances: [{ asset_code: 'USDC', asset_issuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN', balance: '0' }],
@@ -270,16 +269,8 @@ describe('StellarService.sendPaymentWithClaimableFallback', () => {
   });
 
   it('falls back to claimable balance when recipient account does not exist (loadAccount throws)', async () => {
-    // Sender loads fine; recipient throws (unfunded account)
+    // Recipient throws (unfunded account); sender loads fine
     mockServer.loadAccount
-      .mockResolvedValueOnce({
-        id: 'G_SENDER',
-        sequence: '1',
-        balances: [],
-        signers: [],
-        thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 },
-        incrementSequenceNumber: jest.fn(),
-      })
       .mockRejectedValueOnce(Object.assign(new Error('Account not found'), { response: { status: 404 } }));
 
     const result = await service.sendPaymentWithClaimableFallback(validOptions);
@@ -289,14 +280,6 @@ describe('StellarService.sendPaymentWithClaimableFallback', () => {
 
   it('propagates non-404 Horizon errors instead of falling back', async () => {
     mockServer.loadAccount
-      .mockResolvedValueOnce({
-        id: 'G_SENDER',
-        sequence: '1',
-        balances: [],
-        signers: [],
-        thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 },
-        incrementSequenceNumber: jest.fn(),
-      })
       .mockRejectedValueOnce(Object.assign(new Error('Bad request'), { response: { status: 400 } }));
 
     await expect(service.sendPaymentWithClaimableFallback(validOptions)).rejects.toThrow('Bad request');
