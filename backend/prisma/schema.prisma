@@ -191,6 +191,11 @@ model Transaction {
    @@index([userId, createdAt])
    @@index([status, updatedAt])
    @@index([userId, status, createdAt])
+   @@index([userId, status(sort: Desc), createdAt(sort: Desc)], map: "idx_transaction_user_status_created")
+   @@index([assetCode, createdAt(sort: Desc)], map: "idx_transaction_asset_created")
+   @@index([status, assetCode, createdAt(sort: Desc)], map: "idx_transaction_status_asset_created")
+   @@index([type, assetCode, createdAt(sort: Desc)], map: "idx_transaction_type_asset_created")
+   @@index([status, updatedAt(sort: Desc)], map: "idx_transaction_status_updated")
 }
 
 model FeeReport {
@@ -289,6 +294,7 @@ model KycCustomer {
   @@index([userId])
   @@index([status])
   @@index([deletedAt])
+  @@index([userId, status, createdAt])
 }
 
 // Metadata for KYC identity documents stored in object storage.
@@ -529,8 +535,8 @@ model UploadRecord {
   contentType String
   status      String   @default("PENDING")
   isTemporary Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime @default(now()) @updatedAt @db.Timestamptz(6)
 
   @@index([status])
   @@index([isTemporary, status, createdAt])
@@ -545,9 +551,24 @@ model FeeSchedule {
   feeMinimum    Float     @default(0)
   effectiveFrom DateTime  @default(now())
   createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  updatedAt     DateTime  @default(now()) @updatedAt
 
   @@index([assetCode, effectiveFrom])
+}
+
+// FX rate samples recorded by src/services/fx_analytics.service.ts (#1192)
+model FxRateHistory {
+  id               String   @id @default(uuid())
+  sourceAsset      String
+  destinationAsset String
+  rate             Float
+  bid              Float?
+  ask              Float?
+  spread           Float?
+  recordedAt       DateTime @default(now())
+
+  @@index([sourceAsset, destinationAsset, recordedAt])
+  @@index([recordedAt])
 }
 
 // Admin audit log for tracking privileged administrative actions

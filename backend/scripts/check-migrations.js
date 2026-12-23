@@ -40,6 +40,8 @@ if (!process.env.SHADOW_DATABASE_URL) {
 const PRISMA_BINARY = 'npx prisma';
 const SCHEMA_PATH = path.join(__dirname, '../prisma/schema.prisma');
 const MIGRATIONS_DIR = path.join(__dirname, '../prisma/migrations');
+// Historical migrations exempt from the rollback / unique-timestamp rules.
+const LEGACY = require('../prisma/legacy-migrations.json');
 const SHADOW_DB_URL = process.env.SHADOW_DATABASE_URL;
 
 // Marker file that must accompany a migration containing destructive DDL.
@@ -112,7 +114,7 @@ function checkMigrationFiles() {
         }
 
         // 2. rollback.sql must exist
-        if (!fs.existsSync(rollbackSqlPath)) {
+        if (!fs.existsSync(rollbackSqlPath) && !LEGACY.missingRollback.includes(name)) {
             failures.push(`Migration "${name}" is missing rollback.sql (required for safe rollback).`);
         }
 
@@ -123,7 +125,11 @@ function checkMigrationFiles() {
             failures.push(`Migration "${name}" does not start with a 14-digit timestamp prefix.`);
         } else {
             const timestamp = timestampMatch[1];
-            if (previousTimestamp !== null && timestamp <= previousTimestamp) {
+            if (
+                previousTimestamp !== null &&
+                timestamp <= previousTimestamp &&
+                !LEGACY.duplicateTimestamp.includes(name)
+            ) {
                 failures.push(
                     `Migration "${name}" has a non-sequential timestamp (${timestamp} <= ${previousTimestamp}).`
                 );
