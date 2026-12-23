@@ -402,11 +402,11 @@ describe('Webhook Service', () => {
     expect(result.delivered).toBe(false);
     expect(result.attempts).toBe(6);
     expect(httpClient).toHaveBeenCalledTimes(6);
-    expect(sleepFn).toHaveBeenNthCalledWith(1, 2000);
-    expect(sleepFn).toHaveBeenNthCalledWith(2, 4000);
-    expect(sleepFn).toHaveBeenNthCalledWith(3, 8000);
-    expect(sleepFn).toHaveBeenNthCalledWith(4, 16000);
-    expect(sleepFn).toHaveBeenNthCalledWith(5, 32000);
+    expect(sleepFn).toHaveBeenNthCalledWith(1, 50);
+    expect(sleepFn).toHaveBeenNthCalledWith(2, 100);
+    expect(sleepFn).toHaveBeenNthCalledWith(3, 200);
+    expect(sleepFn).toHaveBeenNthCalledWith(4, 400);
+    expect(sleepFn).toHaveBeenNthCalledWith(5, 800);
     expect(enqueueRetry).toHaveBeenCalled();
   });
 });

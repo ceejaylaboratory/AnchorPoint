@@ -10,11 +10,15 @@ jest.mock('../../lib/prisma', () => ({
   },
 }));
 
+// Flip to false to exercise the real role check.
+let mockAuthenticated = true;
+
 jest.mock('../../api/middleware/auth.middleware', () => {
   const actual = jest.requireActual('../../api/middleware/auth.middleware');
   return {
     ...actual,
-    requireRole: () => (req: any, _res: any, next: any) => {
+    requireRole: (...roles: any[]) => (req: any, res: any, next: any) => {
+      if (!mockAuthenticated) return actual.requireRole(...roles)(req, res, next);
       req.admin = { id: 'admin-1', email: 'admin@example.com', role: 'SUPER_ADMIN' };
       next();
     },
@@ -344,6 +348,11 @@ describe('Admin webhook DLQ routes (#1584)', () => {
 describe('Admin TOTP MFA routes (#1347)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockAuthenticated = false;
+  });
+
+  afterEach(() => {
+    mockAuthenticated = true;
   });
 
   it('returns 401 on /api/admin/mfa/setup when unauthenticated', async () => {

@@ -4,6 +4,14 @@ import express, { Express } from "express";
 import sep31Router from "../sep31/router";
 import { expect, it } from "@jest/globals";
 
+// Transactions are only accepted for receivers with approved KYC.
+jest.mock("../lib/prisma", () => ({
+  __esModule: true,
+  default: {
+    kycCustomer: { findFirst: jest.fn(async () => ({ status: "ACCEPTED" })) },
+  },
+}));
+
 // ─── Test app ─────────────────────────────────────────────────────────────
 // Mount the router without the SEP-10 auth middleware so tests focus on
 // SEP-31 logic. Auth middleware tests live in a separate suite.

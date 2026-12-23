@@ -167,6 +167,9 @@ const envSchema = z.object({
   // reference them by name only. See docs/KEY_MANAGEMENT.md.
   STELLAR_FEE_BUMP_SECRET: z.string().optional(),
   STELLAR_DISTRIBUTION_SECRET: z.string().optional(),
+  // Public keys checked by the financial reconciliation worker.
+  STELLAR_ISSUING_ACCOUNT: z.string().optional(),
+  STELLAR_DISTRIBUTION_ACCOUNT: z.string().optional(),
   STELLAR_BASE_FEE: z.string().default('100'),
   RELAYER_PUBLIC_KEY: z.string().optional(),
   RELAYER_SECRET_KEY: z.string().optional(),

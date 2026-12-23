@@ -32,7 +32,7 @@ describe('CryptoService — core encrypt/decrypt', () => {
 
   it('throws on tampered auth tag', () => {
     const { encryptedData, iv } = cryptoService.encrypt('hello');
-    const tampered = encryptedData.slice(0, -2) + '00'; // flip last byte of auth tag
+    const tampered = encryptedData.slice(0, -2) + (encryptedData.endsWith('00') ? '01' : '00'); // change last byte of auth tag
     expect(() => cryptoService.decrypt(tampered, iv)).toThrow();
   });
 
@@ -44,10 +44,11 @@ describe('CryptoService — core encrypt/decrypt', () => {
 });
 
 describe('CryptoService — PII helpers (encryptPii / decryptPii)', () => {
-  it('encryptPii produces a self-contained 3-segment string', () => {
+  it('encryptPii produces a self-contained versioned payload', () => {
     const payload = cryptoService.encryptPii('Jane Smith');
     const parts = payload.split(':');
-    expect(parts).toHaveLength(3); // <iv>:<ciphertext>:<authtag>
+    expect(parts).toHaveLength(5); // v2:<keyId>:<iv>:<ciphertext>:<authtag>
+    expect(parts[0]).toBe('v2');
   });
 
   it('decryptPii recovers the original plaintext', () => {

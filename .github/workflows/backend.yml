@@ -1,222 +1,239 @@
 name: Backend CI/CD
 
+# Runs on every PR to main, without a path filter, because a required check that
+# never starts would leave a PR unmergeable. The `changes` job skips the heavy
+# jobs when nothing relevant changed.
+#
+# To make failures block merging, require the "Backend CI" check on main.
 on:
   push:
-    branches: ["**"]
-    paths:
-      - 'backend/**'
-      - '.github/workflows/backend.yml'
-  pull_request:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'package.json'
+      - 'package-lock.json'
       - '.github/workflows/backend.yml'
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly: repeats the suites to surface flaky tests.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: backend
 
 jobs:
-  audit:
-    name: Dependency audit
+  changes:
+    name: Detect backend changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: read
-      security-events: write
+      pull-requests: read
     defaults:
       run:
-        working-directory: backend
+        working-directory: .
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check changed files
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          backend=true
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
+            grep -qE '^(backend/|package(-lock)?\.json$|\.github/workflows/backend\.yml$)' <<< "$files" || backend=false
+          fi
+          echo "backend=$backend" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: 'package-lock.json'
-
-      - name: Install dependencies
-        run: npm install --ignore-scripts --no-audit
-
-      - name: Run npm audit
-        run: npm audit --audit-level=high
-
-      - name: Run Trivy filesystem scan
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          scan-type: 'fs'
-          scan-ref: 'backend'
-          format: 'sarif'
-          output: 'trivy-backend.sarif'
-          severity: 'HIGH,CRITICAL'
-          exit-code: '1'
-
-      - name: Upload SARIF report
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: 'backend/trivy-backend.sarif'
-
-  validate:
-    name: Validate Migration Integrity (${{ matrix.db_name }})
+  quality:
+    name: Lint and build
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - db_name: cidb_ci_1
-            shadow_db_name: shadowdb_ci_1
-          - db_name: cidb_ci_2
-            shadow_db_name: shadowdb_ci_2
-    env:
-      PGHOST: 127.0.0.1
-      PGPORT: 5432
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      # Unique database per matrix runner so concurrent jobs never share state.
-      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/${{ matrix.db_name }}"
-      SHADOW_DATABASE_URL: "postgresql://postgres:postgres@localhost:5433/${{ matrix.shadow_db_name }}"
-
-    services:
-      redis:
-        image: redis
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: ${{ matrix.db_name }}
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      postgres-shadow:
-        image: postgres:15
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: ${{ matrix.shadow_db_name }}
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    defaults:
-      run:
-        working-directory: backend
-
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: 'package-lock.json'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm install --ignore-scripts --no-audit
+        run: npm ci --ignore-scripts --no-audit
 
-      # Generate the Prisma client before any migration steps so that all
-      # downstream commands (migrate deploy, migrate diff, ts-node scripts)
-      # have the correct client bindings available.
       - name: Generate Prisma client
         run: npx prisma generate
 
-      # Fast environment check — fails immediately with a clear message if
-      # DATABASE_URL is missing or malformed, rather than surfacing a cryptic
-      # Prisma error several steps later.
-      - name: Validate migration environment
-        run: node scripts/validate-migration-env.js
+      - name: Lint
+        run: npm run lint -- --quiet
 
-      # Clean the verification database schema before running migrations
-      # This ensures a fresh state and prevents "relation already exists" errors
-      - name: Clean verification database schema
-        run: |
-          npx prisma db execute --url "$DATABASE_URL" --stdin <<EOF
-          DROP SCHEMA IF EXISTS public CASCADE;
-          CREATE SCHEMA public;
-          EOF
+      # Jest only transpiles, so this is what type-checks the tests.
+      - name: Type-check (including tests)
+        run: npm run typecheck
 
-      - name: Verify Migrations Against Temporary Database
-        env:
-          VERIFY_MIGRATIONS_ALLOW_RESET: "true"
-        run: npm run migrate:verify
-
-      - name: Run Migration Integrity Checker
-        run: node scripts/check-migrations.js
-
-      # Migration safety gate: fails the PR on missing rollback files,
-      # unapproved destructive DDL, or non-sequential migration timestamps.
-      - name: Check migration safety
-        run: node scripts/check-migration-safety.js
-
-      # Emit migration status as an artefact so reviewers can see which
-      # migrations are applied without re-running CI.
-      - name: Report migration status
-        if: always()
-        run: |
-          echo "## Migration Status" > migration-status.md
-          npx prisma migrate status >> migration-status.md 2>&1 || true
-
-      - name: Upload migration status report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: migration-status-${{ matrix.db_name }}
-          path: backend/migration-status.md
-          retention-days: 7
-
-      - name: Audit dependencies
-        continue-on-error: true
-        run: npm audit --audit-level=high
-
-      - name: Wait for Postgres
-        run: |
-          for i in {1..30}; do
-            pg_isready -q -h 127.0.0.1 -p 5432 -U postgres && break
-            sleep 1
-          done
-
-      - name: Run DB migrations
-        run: npx prisma migrate deploy || npx prisma db push
-
-      - name: Run Lint
-        run: npm run lint
+      - name: Build
+        run: npm run build
 
       - name: Validate OpenAPI spec
         run: npm run swagger:validate
 
-      - name: Run Tests
-        run: npm test
+  test:
+    name: Test
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/cidb
+      REDIS_URL: redis://localhost:6379
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cidb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
 
-      # Repeatedly run the integration suite to prove there is no flakiness.
-      # Each iteration starts from a clean schema so state cannot leak between runs.
-      - name: Verify zero flakiness (10 consecutive runs)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Apply migrations
+        run: npx prisma migrate deploy
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      # These suites wipe shared tables, so they run one at a time.
+      - name: Integration tests
+        run: npm run test:integration
+
+      - name: Repeat tests to detect flakiness
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
-          set -euo pipefail
           for i in $(seq 1 10); do
-            echo "::group::Integration test run $i/10"
-            npx prisma db execute --url "$DATABASE_URL" --stdin <<EOF
-          DROP SCHEMA IF EXISTS public CASCADE;
-          CREATE SCHEMA public;
-          EOF
-            npx prisma migrate deploy
-            npm test
+            echo "::group::Run $i/10"
+            npm run test:unit
+            npm run test:integration
             echo "::endgroup::"
           done
 
-      - name: Cleanup test artifacts
-        if: always()
-        run: rm -rf coverage logs test.db* migration-status.md
+  migrations:
+    name: Migration check
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/cidb
+      SHADOW_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/shadowdb
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cidb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      postgres-shadow:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: shadowdb
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Apply migrations to an empty database
+        run: npx prisma migrate deploy
+
+      - name: Verify expected indexes
+        run: npm run migrate:verify
+
+      # Rollback files, ordering, unapproved destructive DDL and schema drift.
+      - name: Check migration integrity
+        run: node scripts/check-migrations.js
+
+  backend-ci:
+    name: Backend CI
+    needs: [changes, quality, test, migrations]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Fail unless every job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES: ${{ needs.changes.result }}
+        run: |
+          echo "Results: $RESULTS"
+          [ "$CHANGES" = success ] || exit 1
+          case " $RESULTS " in
+            *" failure "* | *" cancelled "*) exit 1 ;;
+          esac

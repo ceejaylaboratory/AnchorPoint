@@ -14,6 +14,7 @@ jest.mock('../lib/prisma', () => ({
         contractEvent: {
           findFirst: jest.fn().mockResolvedValue({ ledger: 150 }),
         },
+        systemConfig: { upsert: jest.fn().mockResolvedValue({}) },
       })
     ),
   },

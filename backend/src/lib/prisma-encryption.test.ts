@@ -55,15 +55,26 @@ describe('Prisma Encryption Middleware', () => {
 
   describe('decryptFields', () => {
     it('should decrypt specified fields', async () => {
-      const data = { firstName: 'enc:encrypted_value', lastName: 'enc:encrypted_value', status: 'PENDING' };
+      // Identity KMS: wrapping and unwrapping the data key are no-ops.
+      const kms = {
+        encryptKey: jest.fn(async (key: string) => ({ ciphertext: key, keyVersion: '1', algorithm: 'AES-256-GCM', timestamp: Date.now() })),
+        decryptKey: jest.fn(async ({ ciphertext }: { ciphertext: string }) => ciphertext),
+      } as any;
+      const encrypted = await encryptFields({ firstName: 'John', lastName: 'Doe', status: 'PENDING' }, ['firstName', 'lastName'], kms);
+      expect(encrypted.firstName).toMatch(/^enc:/);
+
+      const result = await decryptFields(encrypted, ['firstName', 'lastName'], kms, 'kyc-service');
+
+      expect(result).toEqual({ firstName: 'John', lastName: 'Doe', status: 'PENDING' });
+      expect(kms.decryptKey).toHaveBeenCalledTimes(2);
+    });
+
+    it('should refuse to decrypt for an unauthorized service', async () => {
       const { getKeyManagementService } = require('../lib/key-management.service');
-      const mockKms = getKeyManagementService();
 
-      const result = await decryptFields(data, ['firstName', 'lastName'], mockKms);
-
-      expect(result.firstName).toBe('decrypted_data');
-      expect(result.lastName).toBe('decrypted_data');
-      expect(mockKms.decryptKey).toHaveBeenCalledTimes(2);
+      await expect(
+        decryptFields({ firstName: 'enc:encrypted_value' }, ['firstName'], getKeyManagementService(), 'other-service')
+      ).rejects.toThrow('Unauthorized decryption attempt');
     });
 
     it('should skip non-encrypted fields', async () => {

@@ -18,6 +18,11 @@ import xss from 'xss';
  * Express assigns to it.
  */
 export const sanitizeRequestMiddleware = (req: Request, _res: Response, next: NextFunction) => {
+  // body-parser 2 leaves req.body undefined when nothing was sent; handlers
+  // destructure it and expect the body-parser 1 behaviour.
+  if (req.body === undefined) {
+    req.body = {};
+  }
   if (req.body && typeof req.body === 'object') {
     req.body = sanitizeValue(req.body);
   }

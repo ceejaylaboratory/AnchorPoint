@@ -5,6 +5,11 @@ import prisma from '../lib/prisma';
 
 // Mock auth middleware for testing
 jest.mock('../api/middleware/auth.middleware', () => ({
+  ...jest.requireActual('../api/middleware/auth.middleware'),
+  requireRole: () => (req: any, _res: any, next: any) => {
+    req.admin = { id: 'e2e-admin', email: 'e2e-admin@example.com', role: 'SUPER_ADMIN' };
+    next();
+  },
   authMiddleware: (req: any, res: any, next: any) => {
     req.user = {
       publicKey: req.headers['x-mock-account'] || req.body?.account || req.query?.account || 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K'
@@ -16,6 +21,7 @@ jest.mock('../api/middleware/auth.middleware', () => ({
 
 // Mock rate limiters
 jest.mock('../api/middleware/rate-limit.middleware', () => ({
+  createRateLimiter: () => (_req: any, _res: any, next: any) => next(),
   submissionLimiter: (req: any, res: any, next: any) => next(),
   apiLimiter: (req: any, res: any, next: any) => next(),
   authLimiter: (req: any, res: any, next: any) => next(),
@@ -76,7 +82,7 @@ e2eSuite('SEP-31 Cross-Border Payment E2E Flow', () => {
         .field('last_name', 'Smith')
         .field('email_address', 'alice.smith@example.com')
         .field('bank_account_number', '1111111111')
-        .field('bank_routing_number', '021000021')
+        .field('bank_number', '021000021')
         .field('address', '123 Main St, New York, NY 10001');
 
       expect(res.status).toBe(202);
@@ -101,7 +107,7 @@ e2eSuite('SEP-31 Cross-Border Payment E2E Flow', () => {
         .field('last_name', 'Johnson')
         .field('email_address', 'bob.johnson@example.com')
         .field('bank_account_number', '2222222222')
-        .field('bank_routing_number', '021000021')
+        .field('bank_number', '021000021')
         .field('address', '456 Oak Ave, London, UK');
 
       expect(res.status).toBe(202);

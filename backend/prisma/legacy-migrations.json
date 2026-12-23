@@ -1,0 +1,22 @@
+{
+  "_comment": "Migrations that predate the rollback and unique-timestamp rules. They may already be applied, so they cannot be renamed. Never add to this list: new migrations must follow the rules.",
+  "missingRollback": [
+    "20260623000000_init_postgres",
+    "20260624000000_add_multisig_contract_event_asset_index",
+    "20260627094058_add_upload_record",
+    "20260727130000_add_admin_audit_and_recurring_retry",
+    "20260728000000_add_upload_record_expiry",
+    "20260730085000_add_kyc_expiration_grace_period",
+    "20260827120000_add_quote_status",
+    "20260828000000_add_transaction_kyc_composite_indexes",
+    "20260924000000_add_fx_rate_history",
+    "20260925120000_add_transaction_quote_and_claimable_balance",
+    "20261015000000_add_admin_user_role",
+    "20261015000000_add_audit_log_fields",
+    "20261017000000_add_fee_schedule"
+  ],
+  "duplicateTimestamp": [
+    "20260924000000_add_kyc_customer_soft_delete",
+    "20261015000000_add_audit_log_fields"
+  ]
+}

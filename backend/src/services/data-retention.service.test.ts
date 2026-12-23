@@ -1,7 +1,14 @@
 import { softDeleteKycCustomer, queueKycDocumentPurge, processKycDocumentPurgeQueue, getRetentionCutoff } from '../services/data-retention.service';
 import prisma from '../lib/prisma';
+import { storageProvider } from '../services/storage-provider.service';
 
-jest.mock('../lib/prisma');
+jest.mock('../lib/prisma', () => ({
+  __esModule: true,
+  default: {
+    kycCustomer: { updateMany: jest.fn(), findUnique: jest.fn() },
+    uploadRecord: { findMany: jest.fn() },
+  },
+}));
 jest.mock('../lib/redis', () => ({
   redis: {
     lpush: jest.fn().mockResolvedValue(1),
@@ -69,12 +76,15 @@ describe('Data Retention Service', () => {
 
       (prisma.kycCustomer.findUnique as jest.Mock).mockResolvedValue({
         id: 'cust-123',
-        deletedAt: new Date('2020-01-01'),
+        deletedAt: new Date('2010-01-01'),
       });
+
+      (prisma.uploadRecord.findMany as jest.Mock).mockResolvedValue([{ key: 'kyc/user-123/id.png' }]);
 
       const count = await processKycDocumentPurgeQueue();
 
       expect(count).toBe(1);
+      expect(storageProvider.deleteObject).toHaveBeenCalledWith('kyc/user-123/id.png');
     });
   });
 });

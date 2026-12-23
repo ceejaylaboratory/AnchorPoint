@@ -37,7 +37,7 @@ publish an advisory after a patch is available.
 CI runs two gates on every pull request:
 
 - **`npm audit --audit-level=high`** in the `audit` jobs of
-  `backend.yml` and `dashboard.yml` fails the build when a dependency has a
+  `backend-audit.yml` and `dashboard.yml` fails the build when a dependency has a
   High or Critical advisory.
 - **Trivy** scans the built container images in `docker.yml` (before push on
   `main`, and against locally built images on pull requests) and fails on any

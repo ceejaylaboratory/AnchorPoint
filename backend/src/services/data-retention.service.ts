@@ -60,7 +60,7 @@ export const processKycDocumentPurgeQueue = async (): Promise<number> => {
   const redis = await import('../lib/redis').then((m) => m.redis);
   let processed = 0;
 
-  while (true) {
+  for (;;) {
     const job = await redis.rpop(KYC_DOCUMENT_PURGE_QUEUE);
     if (!job) break;
 
