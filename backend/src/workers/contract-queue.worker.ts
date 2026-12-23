@@ -6,6 +6,12 @@ import logger from '../utils/logger';
 import { defaultWorkerOptions, QUEUE_NAMES, retryStrategies } from '../config/queue';
 import { ContractJobData, JobResult } from '../services/contract-queue.service';
 import sorobanErrorService from '../services/soroban-error.service';
+import {
+  AccountLockError,
+  SubmissionOutcomeUnknownError,
+  stellarSubmissionService,
+  toSubmissionServer,
+} from '../services/stellar-submission.service';
 import { setupWorkerGracefulShutdown } from './graceful-shutdown';
 
 /**
@@ -224,7 +230,11 @@ async function processTransactionSubmit(job: Job<ContractJobData>): Promise<JobR
     await job.updateProgress(30);
 
     // Submit to Stellar network
-    const response = await server.submitTransaction(transaction as StellarSdk.Transaction);
+    const response = await stellarSubmissionService.submitSigned({
+      transaction,
+      server: toSubmissionServer(server),
+      flow: 'contract_queue',
+    });
 
     await job.updateProgress(90);
 
@@ -254,6 +264,11 @@ async function processTransactionSubmit(job: Job<ContractJobData>): Promise<JobR
     if (error.response?.data?.extras?.result_codes) {
       const resultCodes = error.response.data.extras.result_codes;
       logger.error('Stellar error codes:', resultCodes);
+    }
+
+    // The job carries a signed envelope, so BullMQ retries resend the same hash.
+    if (error instanceof AccountLockError || error instanceof SubmissionOutcomeUnknownError) {
+      throw error;
     }
 
     if (sorobanErrorService.isRetryable(error)) {

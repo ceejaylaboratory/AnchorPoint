@@ -2,6 +2,12 @@ import * as StellarSdk from '@stellar/stellar-sdk';
 import prisma from '../lib/prisma';
 import logger from '../utils/logger';
 import { MultisigStatus } from '@prisma/client';
+import {
+  AccountLockError,
+  SubmissionOutcomeUnknownError,
+  stellarSubmissionService,
+  toSubmissionServer,
+} from './stellar-submission.service';
 
 /** Statuses in which a transaction is still collecting (or may need to re-collect) signatures. */
 const COLLECTING_STATUSES: MultisigStatus[] = [
@@ -528,8 +534,9 @@ class MultisigService {
       try {
         return { transaction: await this.attemptSubmission(transactionId), changed: true };
       } catch (error) {
-        // attemptSubmission has already marked the transaction FAILED and
-        // notified signers; report the reconciled state instead of throwing.
+        // attemptSubmission has already recorded the failure (or left the
+        // transaction READY if it can be resubmitted); report that state
+        // instead of throwing.
         const failed = await this.getTransaction(transactionId);
         return { transaction: failed ?? this.formatTransactionDetails(updated), changed: true };
       }
@@ -682,7 +689,11 @@ class MultisigService {
       ) as StellarSdk.Transaction;
 
       // Submit to Stellar network
-      const result = await server.submitTransaction(transaction);
+      const result = await stellarSubmissionService.submitSigned({
+        transaction,
+        server: toSubmissionServer(server),
+        flow: 'multisig',
+      });
 
       // Update transaction as submitted
       const updated = await prisma.multisigTransaction.update({
@@ -704,6 +715,12 @@ class MultisigService {
       return this.formatTransactionDetails(updated);
     } catch (error: any) {
       logger.error(`Failed to submit transaction ${transactionId}:`, error);
+
+      // Not a failure of the transaction itself: leave it READY so the same
+      // signed envelope can be submitted again, which is always safe.
+      if (error instanceof AccountLockError || error instanceof SubmissionOutcomeUnknownError) {
+        throw error;
+      }
 
       // Update transaction as failed
       const updated = await prisma.multisigTransaction.update({

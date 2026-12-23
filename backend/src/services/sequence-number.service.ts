@@ -22,6 +22,11 @@ type HorizonSequenceServer = {
   loadAccount: (accountPublicKey: string) => Promise<SequenceAccount>;
 };
 
+/**
+ * @deprecated Not used by any submission path. Its lock is not extended while a
+ * submission runs and its counter drifts after a failed one. Submit through
+ * StellarSubmissionService instead.
+ */
 export class SequenceNumberManager {
   private redisPrefix: string;
   private lockTimeout: number;

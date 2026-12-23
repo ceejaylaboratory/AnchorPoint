@@ -39,13 +39,22 @@ jest.mock('@stellar/stellar-sdk', () => {
       })),
     },
     TransactionBuilder: {
-      fromXDR: jest.fn().mockReturnValue({}),
+      fromXDR: jest.fn().mockReturnValue({ source: 'GSOURCE', sequence: '1' }),
     },
     Networks: {
       TESTNET: 'Test SDF Network ; September 2015',
     },
   };
 });
+
+jest.mock('../lib/redis', () => ({
+  redis: {},
+  redlock: {
+    acquire: jest.fn().mockResolvedValue({}),
+    extend: jest.fn().mockResolvedValue({}),
+    release: jest.fn().mockResolvedValue(undefined),
+  },
+}));
 
 jest.mock('../services/soroban-error.service', () => ({
   getErrorDetails: jest.fn().mockReturnValue({ message: 'test error' }),
@@ -99,6 +108,17 @@ describe('Contract Queue Worker', () => {
     const result = await processJob(mockJob as Job);
     expect(result.success).toBe(true);
     expect(result.transactionId).toBe('TEST_HASH');
+  });
+
+  it('should let BullMQ retry when the account lock is unavailable', async () => {
+    const { redlock } = jest.requireMock('../lib/redis');
+    redlock.acquire.mockRejectedValueOnce(new Error('Redis down'));
+    const sorobanErrorService = require('../services/soroban-error.service');
+    sorobanErrorService.isRetryable.mockReturnValue(false);
+    mockJob.data = { type: 'TRANSACTION_SUBMIT', parameters: { envelopeXdr: 'TEST_XDR' } };
+
+    await expect(processJob(mockJob as Job)).rejects.toMatchObject({ name: 'AccountLockError' });
+    sorobanErrorService.isRetryable.mockReturnValue(true);
   });
 
   it('should retry jobs on specific errors', async () => {
