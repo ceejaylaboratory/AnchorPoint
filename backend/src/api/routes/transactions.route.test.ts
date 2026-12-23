@@ -250,6 +250,25 @@ describe('Transactions Router', () => {
       );
     });
 
+    it('refuses to change a SEP-24 transaction', async () => {
+      (prisma.transaction.update as jest.Mock).mockClear();
+      (prisma.transaction.findFirst as jest.Mock).mockResolvedValue({
+        id: 'tx_24',
+        userId: 'user_123',
+        status: 'INCOMPLETE',
+        sep24RequestKey: 'key',
+      });
+
+      const res = await request(app)
+        .patch('/api/transactions/tx_24/status')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ status: 'COMPLETED' });
+
+      expect(res.statusCode).toBe(409);
+      expect(res.body.code).toBe('SEP24_STATUS_MANAGED');
+      expect(prisma.transaction.update).not.toHaveBeenCalled();
+    });
+
     it('should return 404 if transaction not found', async () => {
       (prisma.transaction.findFirst as jest.Mock).mockResolvedValue(null);
 
