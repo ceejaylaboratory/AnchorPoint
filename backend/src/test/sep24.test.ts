@@ -15,6 +15,8 @@ jest.mock('../lib/prisma', () => ({
     quote: {
       findUnique: jest.fn(),
     },
+    user: { createMany: jest.fn(), findUniqueOrThrow: jest.fn(async () => ({ id: 'user-1' })) },
+    transaction: { create: jest.fn(async () => ({})) },
   },
 }));
 

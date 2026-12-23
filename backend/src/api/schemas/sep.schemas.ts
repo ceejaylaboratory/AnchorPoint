@@ -103,6 +103,8 @@ export const sep24InteractiveBodySchema = z.object({
   callback: httpsUrl('callback').optional(),
   memo: optionalString('memo', 88),
   memo_type: memoType.optional(),
+  /** Client-chosen id for this submission; retries must repeat it. */
+  nonce: resourceId('nonce').optional(),
 });
 
 const SEP24_STATUSES = [
