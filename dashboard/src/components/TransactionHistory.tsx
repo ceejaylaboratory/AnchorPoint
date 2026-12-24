@@ -22,6 +22,7 @@ import { useTransactionStore } from '../store/transactionStore';
 import { useTransactionSocket } from '../hooks/useTransactionSocket';
 import { useTableRowKeyboardNavigation } from '../hooks/useKeyboardShortcuts';
 import { TableShortcutHints } from './TableShortcutHints';
+import { formatCryptoAmount } from '../lib/amountFormat';
 
 export interface Transaction {
   id: string;
@@ -714,7 +715,8 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({
                       {/* Amount */}
                       <div className="col-span-2 text-right">
                         <span className="font-mono font-bold text-slate-100 block">
-                          {tx.type === 'Withdrawal' ? `-${tx.amount}` : `+${tx.amount}`} {tx.asset}
+                          {tx.type === 'Withdrawal' ? '-' : '+'}
+                          {formatCryptoAmount(tx.amount, { asset: tx.asset, minDecimals: 2 })} {tx.asset}
                         </span>
                       </div>
 
@@ -770,7 +772,8 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({
                         {/* Amount & Asset */}
                         <div className="text-right" data-testid={`tx-card-amount-${item.index}`}>
                           <span className="font-mono font-bold text-slate-100 text-sm">
-                            {tx.type === 'Withdrawal' ? `-${tx.amount}` : `+${tx.amount}`} {tx.asset}
+                            {tx.type === 'Withdrawal' ? '-' : '+'}
+                            {formatCryptoAmount(tx.amount, { asset: tx.asset, minDecimals: 2 })} {tx.asset}
                           </span>
                         </div>
                       </div>

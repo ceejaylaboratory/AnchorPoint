@@ -7,6 +7,7 @@ import { useTranslation } from '../i18n/config';
 import { computePayoutBreakdown, fetchFeeEstimate } from '../lib/fees';
 import type { FeeEstimate } from '../lib/fees';
 import { useNetworkStatus } from '../hooks/useNetworkStatus';
+import { formatCryptoAmount } from '../lib/amountFormat';
 
 interface FormValues {
   [key: string]: string;
@@ -43,8 +44,8 @@ const getFieldType = (key: string): React.HTMLInputTypeAttribute => {
   return 'text';
 };
 
-const formatMoney = (value: number): string =>
-  value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+const formatMoney = (value: number, assetCode?: string): string =>
+  formatCryptoAmount(value, { asset: assetCode, minDecimals: 2 });
 
 export const WithdrawalForm = ({
   fields,
@@ -287,26 +288,26 @@ export const WithdrawalForm = ({
                 <div className="flex items-center justify-between">
                   <dt className="text-slate-400">Amount</dt>
                   <dd data-testid="fee-amount" className="font-medium text-slate-200">
-                    {formatMoney(breakdown.amount)}
+                    {formatMoney(breakdown.amount, assetCode)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between">
                   <dt className="text-slate-400">Fixed Fee</dt>
                   <dd data-testid="fee-fixed" className="font-medium text-rose-300">
-                    -{formatMoney(breakdown.fixedFee)}
+                    -{formatMoney(breakdown.fixedFee, assetCode)}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between">
                   <dt className="text-slate-400">% Fee</dt>
                   <dd data-testid="fee-percent" className="font-medium text-rose-300">
-                    -{formatMoney(breakdown.percentFee)}
+                    -{formatMoney(breakdown.percentFee, assetCode)}
                   </dd>
                 </div>
                 <div className="my-1 border-t border-slate-700/70" />
                 <div className="flex items-center justify-between">
                   <dt className="font-semibold text-slate-300">You Receive</dt>
                   <dd data-testid="fee-net" className="font-semibold text-emerald-400">
-                    {formatMoney(breakdown.netPayout)}
+                    {formatMoney(breakdown.netPayout, assetCode)}
                   </dd>
                 </div>
               </dl>
