@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Request, Response, NextFunction } from 'express';
 import { config } from '../../config/env';
 import logger from '../../utils/logger';
+import { defaultWebhookDedupeStore } from '../../services/webhook-dedupe.service';
 
 export interface HorizonWebhookSignatureOptions {
   /**
@@ -296,6 +297,22 @@ export function createHorizonWebhookMiddleware(
       });
       res.status(401).json({ error: 'invalid_signature' });
       return;
+    }
+
+    const rawEventId =
+      req.headers['x-webhook-id'] ??
+      req.headers['x-event-id'] ??
+      req.headers['idempotency-key'];
+    const eventId = Array.isArray(rawEventId) ? rawEventId[0] : rawEventId;
+    if (typeof eventId === 'string' && eventId.trim() !== '') {
+      if (!defaultWebhookDedupeStore.recordIfNew(`horizon:${eventId.trim()}`)) {
+        logger.info('Duplicate Horizon webhook delivery ignored', {
+          eventId: eventId.trim(),
+          path: req.path,
+        });
+        res.status(200).json({ status: 'duplicate', ignored: true });
+        return;
+      }
     }
 
     next();
