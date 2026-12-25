@@ -43,6 +43,7 @@ import { WalletManager, toWalletSigningError } from './lib/wallet';
 import { I18nProvider, useTranslation, type Language } from './i18n/config';
 import { ThemeProvider, useTheme } from './contexts/ThemeContext';
 import { ToastContainer, useToastQueue } from './components/NotificationCenter';
+import { dashboardEnv, validateDashboardEnv } from './lib/env';
 
 export { useTheme };
 
@@ -97,7 +98,12 @@ const defaultUiConfig: UiConfig = {
   },
 };
 
-const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://localhost:3002';
+const apiBaseUrl = dashboardEnv.apiBaseUrl;
+const envWarnings = validateDashboardEnv();
+if (envWarnings.length && import.meta.env.PROD) {
+  // eslint-disable-next-line no-console
+  console.warn('[dashboard env]', ...envWarnings);
+}
 const darkSurface = '#020617';
 const lightText = '#ffffff';
 const fallbackPrimaryText = '#93c5fd';
