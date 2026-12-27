@@ -314,6 +314,8 @@ const statusUpdateSchema = z.object({
  *         description: Unauthorized
  *       404:
  *         description: Transaction not found
+ *       409:
+ *         description: The transaction is managed by the SEP-24 flow
  */
 router.patch('/:id/status', authMiddleware, validate({ params: idParams(), body: statusUpdateSchema }), async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
@@ -329,6 +331,15 @@ router.patch('/:id/status', authMiddleware, validate({ params: idParams(), body:
     const existing = await prisma.transaction.findFirst({ where: { id, userId: user.id } });
     if (!existing) {
       return res.status(404).json({ status: 'error', message: 'Transaction not found' });
+    }
+
+    // SEP-24 transactions follow a state machine that this endpoint would bypass.
+    if (existing.sep24RequestKey) {
+      return res.status(409).json({
+        status: 'error',
+        code: 'SEP24_STATUS_MANAGED',
+        message: 'The status of a SEP-24 transaction cannot be changed through this endpoint',
+      });
     }
 
     const tx = await prisma.transaction.update({

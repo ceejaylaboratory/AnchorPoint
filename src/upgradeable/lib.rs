@@ -18,6 +18,11 @@ enum DataKey {
     Approval(Address),
     /// Persisted schema version — checked for compatibility before each upgrade.
     StorageVersion,
+    /// WASM hash installed by the most recent executed upgrade.
+    InstalledWasmHash,
+    /// WASM hash that was active before the most recent executed upgrade.
+    /// Kept so a bad build can be abandoned without losing the known-good hash.
+    PreviousWasmHash,
 }
 
 /// Upgrade proposal structure.
@@ -38,13 +43,40 @@ pub struct UpgradeProposal {
     pub new_schema_version: u32,
 }
 
+/// Minimum delay, in seconds, between an upgrade proposal and its execution.
+///
+/// Even with 3 of 5 approvals the new WASM cannot be installed before this
+/// window has passed, which gives the remaining administrators time to review
+/// the proposed hash and `cancel_upgrade` it.
+pub const UPGRADE_TIMELOCK_SECONDS: u64 = 48 * 60 * 60;
+
+/// Returns true once `UPGRADE_TIMELOCK_SECONDS` have passed since `proposal`
+/// was created.
+fn timelock_elapsed(env: &Env, proposal: &UpgradeProposal) -> bool {
+    let unlocks_at = proposal.proposed_at.saturating_add(UPGRADE_TIMELOCK_SECONDS);
+    env.ledger().timestamp() >= unlocks_at
+}
+
 #[contract]
 pub struct UpgradeableContract;
 
 #[allow(deprecated)]
 #[contractimpl]
 impl UpgradeableContract {
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the security registry consulted before an upgrade executes.
+    /// Restricted to a member of the admin multi-sig: a registry chosen by an
+    /// outsider could force every upgrade to pass (or to fail).
+    pub fn set_security_registry(env: Env, caller: Address, registry: Address) {
+        caller.require_auth();
+        let admin_list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminList)
+            .expect("not initialized");
+        if !admin_list.iter().any(|a| a == caller) {
+            panic!("caller is not an administrator");
+        }
+
         if env
             .storage()
             .instance()
@@ -56,7 +88,7 @@ impl UpgradeableContract {
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
         env.events()
-            .publish((soroban_sdk::symbol_short!("sec_reg"),), registry);
+            .publish((soroban_sdk::symbol_short!("sec_reg"),), (caller, registry));
     }
 
     /// Initializes the contract with the given multi-sig admin list (5 addresses).
@@ -106,6 +138,23 @@ impl UpgradeableContract {
             .unwrap_or(1)
     }
 
+    /// Rejects a WASM hash that cannot be a real upgrade target: the all-zero
+    /// sentinel (no such build exists) and the hash that is already installed
+    /// (the swap would be a no-op that still burns the proposal's approvals).
+    ///
+    /// # Panics
+    /// Panics if `wasm_hash` is zero or equal to the installed hash.
+    fn validate_wasm_hash(env: &Env, wasm_hash: &BytesN<32>) {
+        if *wasm_hash == BytesN::from_array(env, &[0u8; 32]) {
+            panic!("invalid wasm hash: the zero hash is not a deployable build");
+        }
+        let installed: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::InstalledWasmHash);
+        if installed.as_ref() == Some(wasm_hash) {
+            panic!("invalid wasm hash: this build is already installed");
+        }
+    }
+
     /// Proposes an upgrade to a new WASM binary.
     ///
     /// Any administrator can call this function to propose an upgrade.
@@ -120,7 +169,8 @@ impl UpgradeableContract {
     ///                              a successful migration (0 = no update).
     ///
     /// # Panics
-    /// Panics if the caller is not an administrator or if there's already a pending proposal.
+    /// Panics if the caller is not an administrator, if the WASM hash is zero or
+    /// already installed, or if there's already a pending proposal.
     pub fn propose_upgrade(
         env: Env,
         admin: Address,
@@ -139,6 +189,10 @@ impl UpgradeableContract {
         if !admin_list.iter().any(|a| a == admin) {
             panic!("caller is not an administrator");
         }
+
+        // The proposal is the only route that reaches the deployer, so the hash
+        // is validated before any state is written, and again at execution.
+        Self::validate_wasm_hash(&env, &new_wasm_hash);
 
         // Check if there's already a pending proposal
         if env.storage().instance().has(&DataKey::UpgradeProposal) {
@@ -176,7 +230,10 @@ impl UpgradeableContract {
     /// Approves a pending upgrade proposal.
     ///
     /// Any administrator can approve a pending proposal (except the proposer who already approved).
-    /// Requires 3 out of 5 approvals to execute.
+    /// Requires 3 out of 5 approvals to execute. If the third approval lands
+    /// before `UPGRADE_TIMELOCK_SECONDS` have passed since the proposal, the
+    /// upgrade is not executed yet; call `execute_approved_upgrade` once the
+    /// timelock has elapsed.
     ///
     /// # Arguments
     /// * `admin` - The administrator approving the upgrade.
@@ -227,8 +284,8 @@ impl UpgradeableContract {
         let admin_clone = admin.clone();
         let approval_count = proposal.approval_count;
 
-        // Check if we have 3 approvals (3 out of 5)
-        if proposal.approval_count >= 3 {
+        // Check if we have 3 approvals (3 out of 5) and the timelock has elapsed
+        if proposal.approval_count >= 3 && timelock_elapsed(&env, &proposal) {
             // Execute the upgrade (includes schema version validation)
             Self::execute_upgrade(env.clone(), proposal);
         } else {
@@ -247,6 +304,47 @@ impl UpgradeableContract {
         );
     }
 
+    /// Executes a pending upgrade that already has 3 out of 5 approvals, once
+    /// `UPGRADE_TIMELOCK_SECONDS` have passed since it was proposed.
+    ///
+    /// # Arguments
+    /// * `admin` - The administrator triggering the execution.
+    ///
+    /// # Panics
+    /// Panics if the caller is not an administrator, there's no pending proposal,
+    /// the proposal has fewer than 3 approvals, or the timelock has not elapsed.
+    pub fn execute_approved_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+
+        // Verify caller is an administrator
+        let admin_list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminList)
+            .expect("not initialized");
+        if !admin_list.iter().any(|a| a == admin) {
+            panic!("caller is not an administrator");
+        }
+
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeProposal)
+            .expect("no pending proposal");
+
+        if proposal.executed {
+            panic!("proposal already executed");
+        }
+        if proposal.approval_count < 3 {
+            panic!("insufficient approvals");
+        }
+        if !timelock_elapsed(&env, &proposal) {
+            panic!("timelock not elapsed");
+        }
+
+        Self::execute_upgrade(env, proposal);
+    }
+
     /// Executes an upgrade that has received sufficient approvals.
     ///
     /// Schema compatibility is verified before the WASM swap:
@@ -255,7 +353,10 @@ impl UpgradeableContract {
     ///    the current schema version matches.  If not, panic — the upgrade is
     ///    aborted and the proposal remains in the pending (un-executed) state
     ///    so administrators can cancel and re-propose with the correct version.
-    /// 3. After the WASM swap, invoke `migrate_schema` if the new WASM
+    /// 3. Re-validate the WASM hash so a proposal that was accepted before the
+    ///    build changed cannot install a zero or already-running hash, then
+    ///    record the hash it replaces as the rollback target.
+    /// 4. After the WASM swap, invoke `migrate_schema` if the new WASM
     ///    declares a schema version bump (`new_schema_version > current`).
     ///    On success, update `StorageVersion`; on failure, the WASM swap has
     ///    already occurred but the version is left unchanged so the issue is
@@ -298,12 +399,18 @@ impl UpgradeableContract {
         let wasm_hash = proposal.wasm_hash.clone();
         let new_schema_version = proposal.new_schema_version;
 
+        // The approvals may have been collected long after the proposal was
+        // written, so the hash is validated again immediately before the swap.
+        Self::validate_wasm_hash(&env, &wasm_hash);
+        let previous_hash: Option<BytesN<32>> =
+            env.storage().instance().get(&DataKey::InstalledWasmHash);
+
         // Increment the contract version counter.
         let current_version: u32 = env.storage().instance().get(&DataKey::Version).unwrap_or(1);
-        env.storage().instance().set(
-            &DataKey::Version,
-            &current_version.checked_add(1).expect("version overflow"),
-        );
+        let new_version = current_version
+            .checked_add(1)
+            .expect("version overflow");
+        env.storage().instance().set(&DataKey::Version, &new_version);
 
         // Mark proposal as executed
         let mut executed_proposal = proposal;
@@ -315,6 +422,16 @@ impl UpgradeableContract {
         // Perform the WASM upgrade — this replaces the running code.
         env.deployer()
             .update_current_contract_wasm(wasm_hash.clone());
+
+        // Rollback metadata: remember the build that was active so the
+        // multi-sig can abandon a bad upgrade by re-proposing the known hash.
+        match previous_hash.clone() {
+            Some(old) => env.storage().instance().set(&DataKey::PreviousWasmHash, &old),
+            None => env.storage().instance().remove(&DataKey::PreviousWasmHash),
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::InstalledWasmHash, &wasm_hash);
 
         // ── Schema migration ──────────────────────────────────────────────────
         // If the new WASM declares a higher schema version, attempt to run the
@@ -357,7 +474,7 @@ impl UpgradeableContract {
                 soroban_sdk::symbol_short!("upgrade"),
                 soroban_sdk::symbol_short!("executed"),
             ),
-            (wasm_hash, current_version + 1),
+            (current_version, new_version, previous_hash, wasm_hash),
         );
     }
 
@@ -526,6 +643,18 @@ impl UpgradeableContract {
         env.storage().instance().get(&DataKey::UpgradeProposal)
     }
 
+    /// Returns the WASM hash installed by the most recent executed upgrade, or
+    /// None while the original build is still running.
+    pub fn get_installed_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::InstalledWasmHash)
+    }
+
+    /// Returns the WASM hash that the last executed upgrade replaced, which is
+    /// the build a follow-up proposal can roll back to.
+    pub fn get_previous_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::PreviousWasmHash)
+    }
+
     /// Returns whether an administrator has approved the current proposal.
     pub fn has_approved(env: Env, admin: Address) -> bool {
         env.storage()
@@ -538,8 +667,14 @@ impl UpgradeableContract {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger};
     use soroban_sdk::Env;
+
+    /// Advance the ledger clock past the upgrade timelock.
+    fn pass_timelock(env: &Env) {
+        let now = env.ledger().timestamp();
+        env.ledger().set_timestamp(now + UPGRADE_TIMELOCK_SECONDS);
+    }
 
     fn setup_contract() -> (Env, UpgradeableContractClient<'static>, Vec<Address>) {
         let env = Env::default();
@@ -613,6 +748,34 @@ mod test {
     // ── Schema version tests ─────────────────────────────────────────────────
 
     #[test]
+    fn test_set_security_registry_rejects_non_admin() {
+        let (env, client, admin_list) = setup_contract();
+        let stranger = Address::generate(&env);
+        let registry = Address::generate(&env);
+
+        assert!(!admin_list.iter().any(|a| a == stranger));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.set_security_registry(&stranger, &registry);
+        }));
+        assert!(result.is_err(), "only multi-sig admins may wire the registry");
+        let written = env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .has(&soroban_sdk::symbol_short!("sec_reg"))
+        });
+        assert!(!written);
+    }
+
+    #[test]
+    fn test_set_security_registry_requires_admin_auth() {
+        let (env, client, admin_list) = setup_contract();
+        env.mock_auths(&[]);
+        assert!(client
+            .try_set_security_registry(&admin_list.get(0).unwrap(), &Address::generate(&env))
+            .is_err());
+    }
+
+    #[test]
     fn test_schema_version_initial() {
         let (_env, client, _admin_list) = setup_contract();
         // Schema version must be 1 after initialization.
@@ -623,7 +786,7 @@ mod test {
     fn test_propose_upgrade_stores_schema_versions() {
         let (env, client, admin_list) = setup_contract();
 
-        let wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let wasm_hash = BytesN::from_array(&env, &[3u8; 32]);
         client.propose_upgrade(
             &admin_list.get(0).unwrap(),
             &wasm_hash,
@@ -658,6 +821,7 @@ mod test {
 
         // Gather 2 more approvals to reach the 3/5 threshold and trigger
         // execute_upgrade where the schema check lives.
+        pass_timelock(&env);
         client.approve_upgrade(&admin_list.get(1).unwrap());
         client.approve_upgrade(&admin_list.get(2).unwrap());
     }
@@ -669,10 +833,10 @@ mod test {
         // in the test environment because there is no real WASM, but the
         // schema check itself must NOT panic before that point).
         // We verify the check is skipped by catching the expected lower-level
-        // panic that comes from the deployer call with an all-zeros hash.
+        // panic that comes from the deployer call with an arbitrary hash.
         let (env, client, admin_list) = setup_contract();
 
-        let wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let wasm_hash = BytesN::from_array(&env, &[4u8; 32]);
         client.propose_upgrade(
             &admin_list.get(0).unwrap(),
             &wasm_hash,
@@ -683,6 +847,7 @@ mod test {
         // Two more approvals reach the 3/5 threshold.
         // The test may panic at the deployer level but must NOT panic with
         // "schema version mismatch".
+        pass_timelock(&env);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.approve_upgrade(&admin_list.get(1).unwrap());
             client.approve_upgrade(&admin_list.get(2).unwrap());
@@ -720,6 +885,7 @@ mod test {
         );
 
         // Approve to trigger execution; catch any panic from deployer.
+        pass_timelock(&env);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.approve_upgrade(&admin_list.get(1).unwrap());
             client.approve_upgrade(&admin_list.get(2).unwrap());
@@ -735,5 +901,184 @@ mod test {
                 "Guard incorrectly rejected matching schema version: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_propose_upgrade_requires_caller_auth() {
+        let (env, client, admin_list) = setup_contract();
+        env.mock_auths(&[]);
+        assert!(client
+            .try_propose_upgrade(
+                &admin_list.get(0).unwrap(),
+                &BytesN::from_array(&env, &[5u8; 32]),
+                &0u32,
+                &0u32,
+            )
+            .is_err());
+    }
+
+    // ── Timelock tests ───────────────────────────────────────────────────────
+
+    /// Propose an upgrade that requires schema version 99, so reaching
+    /// `execute_upgrade` panics with "schema version mismatch" before any WASM
+    /// swap. That panic is how the tests below observe that execution ran.
+    fn propose_and_approve(
+        env: &Env,
+        client: &UpgradeableContractClient,
+        admin_list: &Vec<Address>,
+        approvals: u32,
+    ) {
+        let wasm_hash = BytesN::from_array(env, &[3u8; 32]);
+        client.propose_upgrade(
+            &admin_list.get(0).unwrap(),
+            &wasm_hash,
+            &99u32,
+            &100u32,
+        );
+        for i in 1..approvals {
+            client.approve_upgrade(&admin_list.get(i).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_threshold_before_timelock_does_not_execute() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        let proposal = client.get_upgrade_proposal().expect("proposal should exist");
+        assert_eq!(proposal.approval_count, 3);
+        assert!(!proposal.executed);
+        assert_eq!(client.version(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "timelock not elapsed")]
+    fn test_execute_one_second_before_timelock_panics() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        env.ledger().set_timestamp(UPGRADE_TIMELOCK_SECONDS - 1);
+        client.execute_approved_upgrade(&admin_list.get(0).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "schema version mismatch")]
+    fn test_execute_at_timelock_runs_upgrade() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        env.ledger().set_timestamp(UPGRADE_TIMELOCK_SECONDS);
+        client.execute_approved_upgrade(&admin_list.get(3).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "schema version mismatch")]
+    fn test_third_approval_after_timelock_executes() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 2);
+
+        pass_timelock(&env);
+        client.approve_upgrade(&admin_list.get(2).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient approvals")]
+    fn test_execute_without_threshold_panics() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 2);
+
+        pass_timelock(&env);
+        client.execute_approved_upgrade(&admin_list.get(0).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not an administrator")]
+    fn test_propose_upgrade_rejects_a_non_admin() {
+        let (env, client, _admin_list) = setup_contract();
+        let stranger = Address::generate(&env);
+        client.propose_upgrade(
+            &stranger,
+            &BytesN::from_array(&env, &[5u8; 32]),
+            &0u32,
+            &0u32,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid wasm hash: the zero hash")]
+    fn test_propose_upgrade_rejects_the_zero_hash() {
+        let (env, client, admin_list) = setup_contract();
+        client.propose_upgrade(
+            &admin_list.get(0).unwrap(),
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &0u32,
+            &0u32,
+        );
+    }
+
+    /// A proposal that names the build already running would burn its approvals
+    /// without changing anything, so it is refused before it is stored.
+    #[test]
+    #[should_panic(expected = "invalid wasm hash: this build is already installed")]
+    fn test_propose_upgrade_rejects_the_installed_hash() {
+        let (env, client, admin_list) = setup_contract();
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::InstalledWasmHash, &hash);
+        });
+        client.propose_upgrade(&admin_list.get(0).unwrap(), &hash, &0u32, &0u32);
+    }
+
+    /// Approvals can arrive long after the proposal was written, so the hash is
+    /// validated again at execution.  A rejected execution must leave the
+    /// proposal pending and the version untouched instead of half-upgrading.
+    #[test]
+    fn test_execute_upgrade_revalidates_the_hash() {
+        let (env, client, admin_list) = setup_contract();
+        let hash = BytesN::from_array(&env, &[6u8; 32]);
+        client.propose_upgrade(&admin_list.get(0).unwrap(), &hash, &1u32, &0u32);
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::InstalledWasmHash, &hash);
+        });
+
+        assert!(client
+            .try_approve_upgrade(&admin_list.get(1).unwrap())
+            .is_ok());
+        assert!(client
+            .try_approve_upgrade(&admin_list.get(2).unwrap())
+            .is_err());
+
+        assert_eq!(client.version(), 1);
+        assert_eq!(client.get_installed_wasm_hash(), Some(hash));
+        assert_eq!(client.get_previous_wasm_hash(), None);
+        let proposal = client
+            .get_upgrade_proposal()
+            .expect("proposal survives the aborted execution");
+        assert!(!proposal.executed);
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not an administrator")]
+    fn test_execute_by_non_admin_panics() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        pass_timelock(&env);
+        client.execute_approved_upgrade(&Address::generate(&env));
+    }
+
+    #[test]
+    fn test_cancel_during_timelock_removes_approved_proposal() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        client.cancel_upgrade(&admin_list.get(4).unwrap());
+        assert!(client.get_upgrade_proposal().is_none());
+        assert!(!client.has_approved(&admin_list.get(0).unwrap()));
+        assert_eq!(client.version(), 1);
     }
 }

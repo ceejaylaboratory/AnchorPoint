@@ -42,6 +42,11 @@ export class MetricsService {
   private sloTransactionSuccessRatio: Gauge<string>;
   private contractPauseTransitionsTotal: Counter<string>;
   private contractPaused: Gauge<string>;
+  private stellarSequenceConflictsTotal: Counter<string>;
+  private stellarSubmissionRetriesTotal: Counter<string>;
+  private stellarSubmissionUnknownTotal: Counter<string>;
+  private stellarAccountLockTotal: Counter<string>;
+  private stellarAccountLockWaitSeconds: Histogram<string>;
 
   constructor() {
     this.registry = new promClient.Registry();
@@ -238,6 +243,40 @@ export class MetricsService {
       name: 'anchor_batch_payment_operations_total',
       help: 'Total number of payment operations processed per batch, labelled by batch_id, asset_code, and status',
       labelNames: ['batch_id', 'asset_code', 'status'] as const,
+      registers: [this.registry],
+    });
+
+    // Per-account Stellar submission serialization. Deliberately not labelled
+    // by account to keep cardinality bounded; accounts are in the logs.
+    this.stellarSequenceConflictsTotal = new promClient.Counter({
+      name: 'stellar_sequence_conflicts_total',
+      help: 'Total number of Stellar submissions rejected with tx_bad_seq, by flow',
+      labelNames: ['flow'] as const,
+      registers: [this.registry],
+    });
+    this.stellarSubmissionRetriesTotal = new promClient.Counter({
+      name: 'stellar_submission_retries_total',
+      help: 'Total number of Stellar submission retries, by flow and reason',
+      labelNames: ['flow', 'reason'] as const,
+      registers: [this.registry],
+    });
+    this.stellarSubmissionUnknownTotal = new promClient.Counter({
+      name: 'stellar_submission_unknown_total',
+      help: 'Total number of Stellar submissions whose outcome could not be established, by flow',
+      labelNames: ['flow'] as const,
+      registers: [this.registry],
+    });
+    this.stellarAccountLockTotal = new promClient.Counter({
+      name: 'stellar_account_lock_total',
+      help: 'Per-account submission lock outcomes (acquired, timeout, unavailable, lost)',
+      labelNames: ['outcome'] as const,
+      registers: [this.registry],
+    });
+    this.stellarAccountLockWaitSeconds = new promClient.Histogram({
+      name: 'stellar_account_lock_wait_seconds',
+      help: 'Time spent waiting for the per-account submission lock in seconds',
+      labelNames: ['outcome'] as const,
+      buckets: [0.01, 0.1, 0.5, 1, 5, 10, 30, 60],
       registers: [this.registry],
     });
 
@@ -446,6 +485,28 @@ export class MetricsService {
    */
   incrementBatchPaymentOperation(batchId: string, assetCode: string, status: string): void {
     this.batchPaymentOperationsTotal.inc({ batch_id: batchId, asset_code: assetCode, status });
+  }
+
+  incrementStellarSequenceConflict(flow: string): void {
+    this.stellarSequenceConflictsTotal.inc({ flow });
+  }
+
+  incrementStellarSubmissionRetry(flow: string, reason: string): void {
+    this.stellarSubmissionRetriesTotal.inc({ flow, reason });
+  }
+
+  incrementStellarSubmissionUnknown(flow: string): void {
+    this.stellarSubmissionUnknownTotal.inc({ flow });
+  }
+
+  observeStellarAccountLock(
+    outcome: 'acquired' | 'timeout' | 'unavailable' | 'lost',
+    waitSeconds?: number
+  ): void {
+    this.stellarAccountLockTotal.inc({ outcome });
+    if (waitSeconds !== undefined) {
+      this.stellarAccountLockWaitSeconds.observe({ outcome }, waitSeconds);
+    }
   }
 
   /**

@@ -13,8 +13,17 @@ import { swaggerOptions } from '../src/config/swagger';
 async function main(): Promise<void> {
   const spec = swaggerJsdoc({ ...swaggerOptions, failOnErrors: true }) as Record<string, unknown>;
   const api = await SwaggerParser.validate(JSON.parse(JSON.stringify(spec)));
-  const pathCount = Object.keys(api.paths ?? {}).length;
-  console.log(`OpenAPI spec is valid (${pathCount} paths).`);
+  const paths = Object.keys(api.paths ?? {});
+  const requiredPrefixes = ['/auth', '/sep', '/admin'];
+  const missingGroups = requiredPrefixes.filter((prefix) => !paths.some((p) => p.includes(prefix)));
+  if (missingGroups.length > 0) {
+    console.warn(`OpenAPI coverage warning: missing path groups ${missingGroups.join(', ')}`);
+  }
+  const hasErrorSchema = Boolean((api as any).components?.schemas?.Error);
+  if (!hasErrorSchema) {
+    throw new Error('OpenAPI spec must define components.schemas.Error');
+  }
+  console.log(`OpenAPI spec is valid (${paths.length} paths).`);
 }
 
 main().catch((error) => {

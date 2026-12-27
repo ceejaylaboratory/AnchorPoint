@@ -373,6 +373,35 @@ const SENSITIVE_CONFIG_KEYS = [
   'CONTRACT_ADMIN_SECRET',
 ] as const;
 
+export function validateProductionSecrets(cfg: {
+  NODE_ENV: string;
+  JWT_SECRET: string;
+  WEBHOOK_SECRET?: string;
+  HORIZON_WEBHOOK_SECRET?: string;
+}): void {
+  if (cfg.NODE_ENV !== 'production') return;
+  if (!cfg.JWT_SECRET || cfg.JWT_SECRET === 'stellar-anchor-secret') {
+    throw new Error('JWT_SECRET must be set to a non-default value in production');
+  }
+  if (!cfg.WEBHOOK_SECRET && !cfg.HORIZON_WEBHOOK_SECRET) {
+    throw new Error('WEBHOOK_SECRET or HORIZON_WEBHOOK_SECRET must be configured in production');
+  }
+}
+
+export function redactSecrets<T extends Record<string, unknown>>(obj: T): T {
+  const redacted: Record<string, unknown> = { ...obj };
+  for (const key of SENSITIVE_CONFIG_KEYS) {
+    if (redacted[key] !== undefined && redacted[key] !== '') {
+      redacted[key] = '***REDACTED***';
+    }
+  }
+  return redacted as T;
+}
+
+if (config.NODE_ENV === 'production') {
+  validateProductionSecrets(config);
+}
+
 /**
  * Decrypt KMS/Vault-prefixed sensitive env values onto the live config object.
  * Falls back to local plaintext in development when KMS is unavailable.

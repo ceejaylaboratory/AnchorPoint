@@ -12,12 +12,18 @@ import {
   Networks,
   Operation,
   Asset,
+  Account,
   FeeBumpTransaction,
   xdr,
 } from '@stellar/stellar-sdk';
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../utils/logger';
 import { stellarService } from './stellar.service';
+import {
+  SubmitResponse,
+  stellarSubmissionService,
+  toSubmissionServer,
+} from './stellar-submission.service';
 import {
   TokenApprovalRequest,
   TokenApprovalResponse,
@@ -221,15 +227,6 @@ export class RelayerService {
     customFee?: number
   ): Promise<ApprovalTransaction> {
     const network = stellarService.getNetwork();
-    const networkPassphrase = stellarService.getPassphrase(network);
-
-    // Determine asset
-    let asset: Asset;
-    if (request.assetCode && request.assetIssuer) {
-      asset = new Asset(request.assetCode, request.assetIssuer);
-    } else {
-      asset = Asset.native();
-    }
 
     // Determine dynamic fee
     let feeNumber: number = customFee || 100;
@@ -243,10 +240,30 @@ export class RelayerService {
       .getHorizonServer(network)
       .loadAccount(this.relayerKeypair.publicKey());
 
-    // Build transaction with approval operation
+    const transaction = this.signApproval(request, feeNumber, sourceAccount);
+
+    return {
+      transactionXdr: transaction.toXDR(),
+      networkPassphrase: stellarService.getPassphrase(network),
+      fee: feeNumber,
+      operations: 1,
+    };
+  }
+
+  /** Build and sign the approval transaction for a loaded relayer account */
+  private signApproval(
+    request: TokenApprovalRequest,
+    fee: number,
+    sourceAccount: Account
+  ): Transaction {
+    const asset =
+      request.assetCode && request.assetIssuer
+        ? new Asset(request.assetCode, request.assetIssuer)
+        : Asset.native();
+
     const transaction = new TransactionBuilder(sourceAccount, {
-      fee: feeNumber.toString(),
-      networkPassphrase,
+      fee: fee.toString(),
+      networkPassphrase: stellarService.getPassphrase(stellarService.getNetwork()),
     })
       .addOperation(
         Operation.allowTrust({
@@ -262,12 +279,7 @@ export class RelayerService {
     // Sign with relayer key
     transaction.sign(this.relayerKeypair);
 
-    return {
-      transactionXdr: transaction.toXDR(),
-      networkPassphrase,
-      fee: feeNumber,
-      operations: 1,
-    };
+    return transaction;
   }
 
   /**
@@ -318,9 +330,11 @@ export class RelayerService {
         passphrase
       );
 
-      const result = await stellarService
-        .getHorizonServer(network)
-        .submitTransaction(feeBumpTx);
+      const result = await stellarSubmissionService.submitSigned({
+        transaction: feeBumpTx,
+        server: toSubmissionServer(stellarService.getHorizonServer(network)),
+        flow: 'fee_bump',
+      });
 
       logger.info('Fee bump transaction submitted successfully:', result.hash);
 
@@ -361,11 +375,36 @@ export class RelayerService {
         };
       }
 
-      // Submit to network
-      const network = stellarService.getNetwork();
-      const result = await stellarService
-        .getHorizonServer(network)
-        .submitTransaction(transaction);
+      return await this.submitWithFeeBump(request.networkPassphrase, async (onSigned) => {
+        onSigned(request.signedTransactionXdr);
+        return stellarSubmissionService.submitSigned({
+          transaction,
+          server: toSubmissionServer(stellarService.getHorizonServer(stellarService.getNetwork())),
+          flow: 'relayer',
+        });
+      });
+    } catch (error: any) {
+      logger.error('Transaction submission error:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Submission failed',
+      };
+    }
+  }
+
+  /**
+   * Run a submission, resubmitting its last signed transaction inside a fee
+   * bump if the network rejects it for paying too little.
+   */
+  private async submitWithFeeBump(
+    networkPassphrase: string,
+    submit: (onSigned: (xdr: string) => void) => Promise<SubmitResponse>
+  ): Promise<TokenApprovalResponse> {
+    let signedXdr = '';
+    try {
+      const result = await submit((xdr) => {
+        signedXdr = xdr;
+      });
 
       logger.info('Transaction submitted successfully:', result.hash);
 
@@ -384,8 +423,8 @@ export class RelayerService {
         logger.warn('Encountered tx_insufficient_fee, attempting automatic fee bump resubmission...');
         try {
           const bumpResult = await this.submitFeeBump({
-            transactionXdr: request.signedTransactionXdr,
-            networkPassphrase: request.networkPassphrase,
+            transactionXdr: signedXdr,
+            networkPassphrase,
           });
 
           if (bumpResult.success && bumpResult.transactionHash) {
@@ -427,16 +466,24 @@ export class RelayerService {
       };
     }
 
-    // Build transaction with dynamic fee estimation
-    const approvalTx = await this.buildApprovalTransaction(request);
+    const { recommendedFee } = await this.getFeeEstimate();
+    const network = stellarService.getNetwork();
 
-    // Submit transaction with fee bump fallback
-    const result = await this.submitSignedTransaction({
-      signedTransactionXdr: approvalTx.transactionXdr,
-      networkPassphrase: approvalTx.networkPassphrase,
+    // Build inside the submission lock: the relayer account is shared by all
+    // requests, so its sequence number must be read and used atomically.
+    return this.submitWithFeeBump(stellarService.getPassphrase(network), async (onSigned) => {
+      const { response } = await stellarSubmissionService.submitBuilt({
+        accountId: this.relayerKeypair.publicKey(),
+        server: toSubmissionServer(stellarService.getHorizonServer(network)),
+        flow: 'relayer',
+        build: (account) => {
+          const transaction = this.signApproval(request, recommendedFee, account);
+          onSigned(transaction.toXDR());
+          return transaction;
+        },
+      });
+      return response;
     });
-
-    return result;
   }
 
   /**

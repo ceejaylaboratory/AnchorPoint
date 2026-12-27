@@ -64,7 +64,7 @@ The contract implements the mandatory SEP-41 (Stellar Token Standard) interface.
 | SEP-41 Function | Signature | Auth Required | Notes |
 | --- | --- | --- | --- |
 | `allowance` | `allowance(owner, spender) -> i128` | none | Returns the remaining allowance; `0` when unset |
-| `approve` | `approve(owner, spender, amount, expiration_ledger)` | `owner.require_auth()` | Overwrites the existing allowance |
+| `approve` | `approve(owner, spender, amount)` | `owner.require_auth()` | Overwrites the existing allowance; allowances do not expire |
 | `balance` | `balance(owner) -> i128` | none | Returns `0` for unknown accounts |
 | `transfer` | `transfer(from, to, amount)` | `from.require_auth()` | Fails on insufficient balance |
 | `transfer_from` | `transfer_from(spender, from, to, amount)` | `spender.require_auth()` | Decrements allowance; fails if allowance is insufficient |
@@ -91,6 +91,32 @@ All state-mutating token operations enforce authorization via `require_auth` on 
 - `burn_from` requires `spender` authorization and consumes allowance.
 
 Read-only methods (`balance`, `allowance`, `decimals`, `name`, `symbol`, `total_supply`) do not require authorization.
+
+### Allowance semantics
+
+An allowance is keyed by `(owner, spender)` and only that spender can use it,
+only against that owner.
+
+| Call | Auth | Effect | Rejected when | Event (topics → data) |
+| --- | --- | --- | --- | --- |
+| `approve(owner, spender, amount)` | `owner` | Sets the allowance to `amount`, replacing the old value | `amount < 0` | `approve, owner, spender` → `amount` |
+| `increase_allowance(owner, spender, amount)` | `owner` | Adds `amount` | `amount < 0`; the result would overflow `i128` (`allowance overflow`) | `inc_allow, owner, spender` → new allowance |
+| `decrease_allowance(owner, spender, amount)` | `owner` | Subtracts `amount` | `amount < 0`; `amount` is more than what is left | `dec_allow, owner, spender` → new allowance |
+| `transfer_from(spender, from, to, amount)` | `spender` | Moves `amount` from `from` to `to` and lowers the allowance by `amount` | `amount <= 0`; allowance or balance too low | `transfer, from, to` → `amount`, then `xfer_from, spender` → `amount` |
+
+- A rejected call changes nothing: a `transfer_from` that fails on the balance
+  leaves the allowance as it was.
+- Spending the whole allowance leaves it at `0`.
+- **Approve race.** Because `approve` overwrites, a spender who sees a pending
+  re-approval can spend the old allowance first and the new one afterwards.
+  To lower an allowance, use `decrease_allowance`: it fails instead of going
+  below what is left. To replace one, `approve(owner, spender, 0)` first and
+  check `allowance` before approving the new amount.
+- Addresses approved with `set_approval_for_all` are operators: their
+  `transfer_from` calls skip the allowance check and do not consume an
+  allowance. Grant it only to contracts you trust with the whole balance.
+
+The edge cases are covered by the `allowance_edge_cases` tests in `src/lib.rs`.
 
 ### Compliance Test Suite
 
