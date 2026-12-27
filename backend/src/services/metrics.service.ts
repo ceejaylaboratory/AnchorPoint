@@ -40,6 +40,8 @@ export class MetricsService {
   private queueLagObservations: Histogram<string>;
   private sloAvailabilityRatio: Gauge<string>;
   private sloTransactionSuccessRatio: Gauge<string>;
+  private contractPauseTransitionsTotal: Counter<string>;
+  private contractPaused: Gauge<string>;
   private stellarSequenceConflictsTotal: Counter<string>;
   private stellarSubmissionRetriesTotal: Counter<string>;
   private stellarSubmissionUnknownTotal: Counter<string>;
@@ -397,6 +399,29 @@ export class MetricsService {
       labelNames: ['sep', 'asset_code', 'window'] as const,
       registers: [this.registry],
     });
+
+    this.contractPauseTransitionsTotal = new promClient.Counter({
+      name: 'anchorpoint_contract_pause_transitions_total',
+      help: 'Indexed Soroban contract pause state transitions',
+      labelNames: ['contract_id', 'action'] as const,
+      registers: [this.registry],
+    });
+
+    this.contractPaused = new promClient.Gauge({
+      name: 'anchorpoint_contract_paused',
+      help: 'Last pause state observed by the Soroban event indexer (1 paused, 0 unpaused)',
+      labelNames: ['contract_id'] as const,
+      registers: [this.registry],
+    });
+  }
+
+  /**
+   * Record an indexed Soroban contract pause-state transition.
+   */
+  recordContractPauseTransition(contractId: string, paused: boolean): void {
+    const action = paused ? 'paused' : 'unpaused';
+    this.contractPauseTransitionsTotal.inc({ contract_id: contractId, action });
+    this.contractPaused.set({ contract_id: contractId }, paused ? 1 : 0);
   }
 
   /**

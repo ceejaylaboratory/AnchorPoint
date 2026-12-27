@@ -222,12 +222,20 @@ the check by accident.
 **If the hook blocks you with a real finding**
 
 1. Do not commit it. Unstage the file: `git reset -- <file>`.
-2. If the value is a live credential, rotate it first — removing the line is
-   not enough.
-3. Move the value into a real secret store or an untracked `.env`, and commit a
-   placeholder to `*.env.example` instead.
-4. If the finding is a placeholder that looks like a real key, add the path to
+2. If the value may have been exposed, revoke it immediately, rotate dependent
+   credentials, and check the issuer's audit logs. Removing the line is not
+   enough.
+3. Move the replacement into a secret manager, GitHub Actions secret, or an
+   untracked `.env`; commit only a placeholder to `*.env.example`.
+4. If it is a confirmed false positive, add the narrowest path to
    `.secretlintignore` with a comment explaining why it is safe.
+
+If it was already pushed, notify maintainers privately and follow the
+revocation, investigation, and coordinated history-cleanup guidance in
+[SECURITY.md](SECURITY.md). A force-push cannot revoke a credential or erase
+copies already held by clones, forks, or caches. Use `gh auth login` for
+repository administration scripts; never paste a PAT into a shell command or
+commit one to a script.
 
 ### Commit Message Convention
 

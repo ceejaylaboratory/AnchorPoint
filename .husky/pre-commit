@@ -29,18 +29,16 @@ fi
 # --- staged files ------------------------------------------------------------
 # --diff-filter=ACMR keeps added/copied/modified/renamed and drops deletions,
 # which have no content to scan. -z so paths with spaces or newlines survive.
-staged=$(git diff --cached --name-only --diff-filter=ACMR -z)
-
-if [ -z "$staged" ]; then
-  echo "pre-commit: nothing staged, nothing to scan"
-  exit 0
-fi
-
 # Write the NUL-separated list to a file: it is the only way to pass paths to
 # secretlint without a shell-quoting bug on an odd filename.
 staged_list=".git/secretlint-staged-$PPID"
 trap 'rm -f "$staged_list"' EXIT INT TERM
-printf '%s' "$staged" >"$staged_list"
+git diff --cached --name-only --diff-filter=ACMR -z >"$staged_list"
+
+if [ ! -s "$staged_list" ]; then
+  echo "pre-commit: nothing staged, nothing to scan"
+  exit 0
+fi
 
 # --- .env files must never be staged ----------------------------------------
 # .gitignore already covers .env, so this only fires on `git add -f`, which is
@@ -61,13 +59,13 @@ lint_status=0
 if command -v npx >/dev/null 2>&1; then
   # `set -e` would abort before the status could be inspected, so the failure is
   # captured explicitly.
-  npx --yes \
+  xargs -0 npx --yes \
     --package secretlint@8 \
     --package @secretlint/secretlint-rule-preset-recommend@8 \
     secretlint \
     --config .secretlintrc.json \
     --no-color \
-    $(tr '\0' '\n' <"$staged_list" | tr '\n' ' ') || lint_status=$?
+    <"$staged_list" || lint_status=$?
 else
   echo "pre-commit: npx not found — cannot run secretlint" >&2
   lint_status=127
