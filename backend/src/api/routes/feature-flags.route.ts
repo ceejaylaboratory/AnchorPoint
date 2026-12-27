@@ -45,6 +45,13 @@ export function createFeatureFlagRouter(featureFlagService: FeatureFlagService):
     }
   );
 
+  // GET /feature-flags/audit - List flag change audit entries
+  router.get('/audit', authMiddleware, (req: Request, res: Response) => {
+    const flagName = typeof req.query.flagName === 'string' ? req.query.flagName : undefined;
+    const entries = featureFlagService.getAuditLog(flagName);
+    res.json({ success: true, data: entries, count: entries.length });
+  });
+
   // GET /feature-flags/:flagName - Get specific flag
   router.get(
     '/:flagName',

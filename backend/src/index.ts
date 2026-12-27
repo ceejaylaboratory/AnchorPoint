@@ -28,6 +28,7 @@ import sep31Router from './api/routes/sep31.route';
 import authRouter from './api/routes/auth.route';
 import { errorHandler, notFoundHandler } from './api/middleware/error-handler.middleware';
 import { requestContextMiddleware } from './api/middleware/request-context.middleware';
+import { apiVersionMiddleware, legacyApiDeprecationMiddleware } from './api/middleware/api-version.middleware';
 import { metricsMiddleware, connectionTracker } from './api/middleware/metrics.middleware';
 import { securityHeadersMiddleware } from './api/middleware/security-headers.middleware';
 import { sanitizeRequestMiddleware } from './api/middleware/sanitize.middleware';
@@ -329,26 +330,12 @@ app.use(securityHeadersMiddleware);
 app.use(tracingMiddleware);
 const PORT = config.PORT;
 
-const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.PRODUCTION_CORS_ORIGINS || '';
-const allowedOrigins = configuredOrigins
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter((origin) => origin.length > 0);
-
-if (process.env.NODE_ENV === 'production' && allowedOrigins.length === 0) {
-  throw new Error('ALLOWED_ORIGINS (or PRODUCTION_CORS_ORIGINS) must be configured in production.');
-}
-
-const fallbackLocalOrigins = ['http://localhost:3000', 'http://127.0.0.1:3000'];
-const effectiveAllowedOrigins = allowedOrigins.length > 0 ? allowedOrigins : fallbackLocalOrigins;
+import { isOriginAllowed, resolveAllowedOrigins } from './config/cors';
+const effectiveAllowedOrigins = resolveAllowedOrigins();
 
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    if (effectiveAllowedOrigins.includes(origin)) {
+    if (isOriginAllowed(origin, effectiveAllowedOrigins)) {
       return callback(null, true);
     }
 
@@ -696,6 +683,28 @@ app.get('/api-docs.json', (req: Request, res: Response) => {
 // Apply metrics tracking middleware
 app.use(connectionTracker);
 app.use(metricsMiddleware);
+
+// Versioned API routes (/api/v1/* and /v1/*)
+const v1ApiRouter = express.Router();
+v1ApiRouter.use(apiVersionMiddleware);
+v1ApiRouter.use('/transactions', transactionsRouter);
+v1ApiRouter.use('/admin', adminRouter);
+v1ApiRouter.use('/config', configRouter);
+v1ApiRouter.use('/reports', feeReportRouter);
+v1ApiRouter.use('/events', eventRouter);
+v1ApiRouter.use('/notifications', notificationsRouter);
+v1ApiRouter.use('/multisig', multisigRouter);
+v1ApiRouter.use('/relayer', relayerRouter);
+v1ApiRouter.use('/recurring-payments', recurringPaymentsRouter);
+v1ApiRouter.use('/queue-dashboard', queueDashboardRouter);
+app.use('/api/v1', v1ApiRouter);
+app.use('/v1', v1ApiRouter);
+
+// Backward-compatible unversioned aliases with Deprecation & Sunset headers
+app.use('/api', (req, res, next) => {
+  if (req.path === '/v1' || req.path.startsWith('/v1/')) return next();
+  return legacyApiDeprecationMiddleware(req, res, next);
+});
 
 app.use('/api/transactions', transactionsRouter);
 app.use('/api/admin', adminRouter);

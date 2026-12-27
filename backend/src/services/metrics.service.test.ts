@@ -100,6 +100,32 @@ describe('MetricsService', () => {
     expect(limitLine).toMatch(/20$/);
   });
 
+  it('records indexed contract pause state and transition metrics', async () => {
+    metricsService.recordContractPauseTransition('CABC', true);
+    metricsService.recordContractPauseTransition('CABC', false);
+
+    const metrics = await metricsService.getMetrics();
+    expect(metrics).toContain('# TYPE anchorpoint_contract_pause_transitions_total counter');
+    expect(metrics).toMatch(
+      /anchorpoint_contract_pause_transitions_total\{[^}]*contract_id="CABC"[^}]*action="paused"[^}]*\} 1/,
+    );
+    expect(metrics).toMatch(
+      /anchorpoint_contract_pause_transitions_total\{[^}]*contract_id="CABC"[^}]*action="unpaused"[^}]*\} 1/,
+    );
+    expect(metrics).toMatch(
+      /anchorpoint_contract_paused\{[^}]*contract_id="CABC"[^}]*\} 0/,
+    );
+  });
+
+  it('exposes status-class requests under a distinct metric name', async () => {
+    metricsService.incrementHttpRequestStatusClass('GET', '/api/test', '2xx');
+
+    const metrics = await metricsService.getMetrics();
+    expect(metrics).toContain('# TYPE http_requests_by_status_class_total counter');
+    expect(metrics).toContain('http_requests_by_status_class_total{');
+    expect(metrics).toContain('status_class="2xx"');
+  });
+
   it('should reset all metrics', async () => {
     metricsService.incrementRequestCount('GET', '/test');
     metricsService.reset();
@@ -233,9 +259,12 @@ describe('MetricsService SEP transaction completion duration (#1600)', () => {
   });
 
   it('uses financial-flow bucket boundaries (10, 30, 60, 120, 300, 600, 1800)', async () => {
+    metricsService.observeSepTransactionCompletionDuration('sep24', 'USDC', 'completed', 0);
     const metrics = await metricsService.getMetrics();
     for (const bucket of [10, 30, 60, 120, 300, 600, 1800]) {
-      expect(metrics).toContain(`sep_transaction_duration_seconds_bucket{le="${bucket}"`);
+      expect(metrics).toMatch(
+        new RegExp(`sep_transaction_duration_seconds_bucket\\{[^}]*le="${bucket}"`),
+      );
     }
   });
 });

@@ -265,7 +265,9 @@ impl XLMWrapper {
         owner.require_auth();
         assert!(amount >= 0, "amount must be non-negative");
         let current = Self::allowance(env.clone(), owner.clone(), spender.clone());
-        let new_allowance = current + amount;
+        // Checked: release builds disable overflow checks, so a plain `+` would
+        // wrap a near-i128::MAX allowance around to a negative value.
+        let new_allowance = current.checked_add(amount).expect("allowance overflow");
         env.storage().persistent().set(
             &DataKey::Allowance(owner.clone(), spender.clone()),
             &new_allowance,
@@ -300,6 +302,9 @@ impl XLMWrapper {
         amount: i128,
     ) {
         spender.require_auth();
+        // Reject zero and negative amounts before touching the allowance: a
+        // negative amount would otherwise be subtracted, raising it.
+        assert!(amount > 0, "amount must be positive");
 
         // Check if operator approval exists first
         let is_operator = env
@@ -1227,6 +1232,262 @@ mod tests {
         fund_user(&te, &user, 30_000_000);
         te.client.deposit(&user, &10_000_000);
         assert_eq!(te.client.balance_of(&user), 10_000_000);
+    }
+}
+
+/// ============================================================================
+/// Allowance edge cases (#1816)
+/// ============================================================================
+/// Approval, increase/decrease and `transfer_from` behavior at the boundaries:
+/// negative and overflowing amounts, the approve-overwrite race, spends that
+/// fail part-way, authorization, and the events each change emits. The
+/// behavior is documented under "Allowance semantics" in the README.
+#[cfg(test)]
+mod allowance_edge_cases {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events};
+    use soroban_sdk::token::StellarAssetClient;
+    use soroban_sdk::{IntoVal, TryFromVal, Val};
+
+    struct Ctx {
+        env: Env,
+        client: XLMWrapperClient<'static>,
+        owner: Address,
+        spender: Address,
+        recipient: Address,
+    }
+
+    /// An initialized wrapper where `owner` holds 1_000 wXLM.
+    fn setup() -> Ctx {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let native_asset = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        let contract_id = env.register_contract(None, XLMWrapper);
+        let client = XLMWrapperClient::new(&env, &contract_id);
+        client.initialize(
+            &admin,
+            &Address::generate(&env),
+            &String::from_str(&env, "Wrapped XLM"),
+            &String::from_str(&env, "wXLM"),
+            &native_asset,
+        );
+
+        let owner = Address::generate(&env);
+        // Deposit plus the 2-entry base reserve the deposit check requires.
+        StellarAssetClient::new(&env, &native_asset).mint(&owner, &(1_000 + 10_000_000));
+        client.deposit(&owner, &1_000);
+
+        let spender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        Ctx {
+            env,
+            client,
+            owner,
+            spender,
+            recipient,
+        }
+    }
+
+    /// Topics and data of the most recent event the wrapper emitted.
+    fn last_event(ctx: &Ctx) -> (soroban_sdk::Vec<Val>, Val) {
+        let (_, topics, data) = ctx.env.events().all().last().unwrap();
+        (topics, data)
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be non-negative")]
+    fn approve_rejects_a_negative_amount() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &-1);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be non-negative")]
+    fn increase_allowance_rejects_a_negative_amount() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+        ctx.client.increase_allowance(&ctx.owner, &ctx.spender, &-50);
+    }
+
+    #[test]
+    fn increase_allowance_refuses_to_overflow() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &(i128::MAX - 10));
+
+        assert!(ctx
+            .client
+            .try_increase_allowance(&ctx.owner, &ctx.spender, &11)
+            .is_err());
+        // The failed call changed nothing; topping up to exactly MAX still works.
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), i128::MAX - 10);
+        ctx.client.increase_allowance(&ctx.owner, &ctx.spender, &10);
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), i128::MAX);
+    }
+
+    #[test]
+    fn transfer_from_rejects_zero_and_negative_amounts_without_touching_the_allowance() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+
+        for amount in [0i128, -50] {
+            assert!(ctx
+                .client
+                .try_transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &amount)
+                .is_err());
+        }
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 100);
+        assert_eq!(ctx.client.balance_of(&ctx.owner), 1_000);
+    }
+
+    #[test]
+    fn transfer_from_of_the_exact_allowance_leaves_zero() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &250);
+
+        ctx.client
+            .transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &250);
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 0);
+        assert!(ctx
+            .client
+            .try_transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &1)
+            .is_err());
+    }
+
+    #[test]
+    fn transfer_from_beyond_the_balance_fails_and_keeps_the_allowance() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &5_000);
+
+        assert!(ctx
+            .client
+            .try_transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &1_001)
+            .is_err());
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 5_000);
+        assert_eq!(ctx.client.balance_of(&ctx.owner), 1_000);
+    }
+
+    #[test]
+    fn decrease_below_zero_fails_and_keeps_the_allowance() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+
+        assert!(ctx
+            .client
+            .try_decrease_allowance(&ctx.owner, &ctx.spender, &101)
+            .is_err());
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 100);
+    }
+
+    /// The classic approve race: a spender who sees a pending re-approval can
+    /// spend the old allowance first and the new one after. `approve`
+    /// overwrites, so the total reachable is old + new; `decrease_allowance`
+    /// fails instead of going below what is left.
+    #[test]
+    fn approve_overwrite_race_and_the_decrease_alternative() {
+        let ctx = setup();
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+
+        // Spender front-runs the owner's re-approval to 50.
+        ctx.client
+            .transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &100);
+        ctx.client.approve(&ctx.owner, &ctx.spender, &50);
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 50);
+        ctx.client
+            .transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &50);
+        assert_eq!(ctx.client.balance_of(&ctx.recipient), 150);
+
+        // Lowering with decrease_allowance instead cannot be front-run into a
+        // larger total: it fails once the spender has used the allowance up.
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+        ctx.client
+            .transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &100);
+        assert!(ctx
+            .client
+            .try_decrease_allowance(&ctx.owner, &ctx.spender, &50)
+            .is_err());
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 0);
+    }
+
+    #[test]
+    fn an_allowance_is_only_usable_by_its_spender_for_its_owner() {
+        let ctx = setup();
+        let stranger = Address::generate(&ctx.env);
+        let other_owner = Address::generate(&ctx.env);
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+
+        // Someone else cannot use the spender's allowance...
+        assert!(ctx
+            .client
+            .try_transfer_from(&stranger, &ctx.owner, &ctx.recipient, &1)
+            .is_err());
+        // ...and the spender cannot use it against a different owner.
+        assert!(ctx
+            .client
+            .try_transfer_from(&ctx.spender, &other_owner, &ctx.recipient, &1)
+            .is_err());
+        assert_eq!(ctx.client.allowance(&ctx.owner, &ctx.spender), 100);
+    }
+
+    #[test]
+    fn allowance_changes_require_the_right_signature() {
+        let ctx = setup();
+
+        ctx.client.approve(&ctx.owner, &ctx.spender, &100);
+        assert_eq!(ctx.env.auths()[0].0, ctx.owner);
+
+        ctx.client.increase_allowance(&ctx.owner, &ctx.spender, &10);
+        assert_eq!(ctx.env.auths()[0].0, ctx.owner);
+
+        ctx.client.decrease_allowance(&ctx.owner, &ctx.spender, &10);
+        assert_eq!(ctx.env.auths()[0].0, ctx.owner);
+
+        ctx.client
+            .transfer_from(&ctx.spender, &ctx.owner, &ctx.recipient, &10);
+        assert_eq!(ctx.env.auths()[0].0, ctx.spender);
+    }
+
+    #[test]
+    fn every_allowance_change_emits_an_event_with_the_new_value() {
+        let ctx = setup();
+        let owner = ctx.owner.clone();
+        let spender = ctx.spender.clone();
+
+        ctx.client.approve(&owner, &spender, &100);
+        let (topics, data) = last_event(&ctx);
+        assert_eq!(
+            topics,
+            (symbol_short!("approve"), owner.clone(), spender.clone()).into_val(&ctx.env)
+        );
+        assert_eq!(i128::try_from_val(&ctx.env, &data).unwrap(), 100);
+
+        ctx.client.increase_allowance(&owner, &spender, &30);
+        let (topics, data) = last_event(&ctx);
+        assert_eq!(
+            topics,
+            (symbol_short!("inc_allow"), owner.clone(), spender.clone()).into_val(&ctx.env)
+        );
+        assert_eq!(i128::try_from_val(&ctx.env, &data).unwrap(), 130);
+
+        ctx.client.decrease_allowance(&owner, &spender, &20);
+        let (topics, data) = last_event(&ctx);
+        assert_eq!(
+            topics,
+            (symbol_short!("dec_allow"), owner.clone(), spender.clone()).into_val(&ctx.env)
+        );
+        assert_eq!(i128::try_from_val(&ctx.env, &data).unwrap(), 110);
+
+        ctx.client
+            .transfer_from(&spender, &owner, &ctx.recipient, &10);
+        let (topics, data) = last_event(&ctx);
+        assert_eq!(
+            topics,
+            (symbol_short!("xfer_from"), spender.clone()).into_val(&ctx.env)
+        );
+        assert_eq!(i128::try_from_val(&ctx.env, &data).unwrap(), 10);
     }
 }
 

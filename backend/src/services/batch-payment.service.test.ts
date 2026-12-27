@@ -6,7 +6,7 @@
 
 import { BatchPaymentService } from '../services/batch-payment.service';
 import { BatchPaymentError, BatchErrorType, PaymentOperation } from '../services/batch-payment.types';
-import { Horizon } from '@stellar/stellar-sdk';
+import { Horizon, TransactionBuilder } from '@stellar/stellar-sdk';
 
 // Mock key management because these tests exercise validation and transaction assembly paths.
 jest.mock('../lib/key-management.service', () => ({
@@ -57,6 +57,8 @@ jest.mock('@stellar/stellar-sdk', () => {
       addOperation: jest.fn().mockReturnThis(),
       build: jest.fn().mockReturnValue({
         sign: jest.fn(),
+        hash: jest.fn().mockReturnValue(Buffer.from('mock-tx')),
+        sequence: '123456789012345679',
         toXDR: jest.fn().mockReturnValue('mock_xdr'),
       }),
     })),
@@ -84,7 +86,7 @@ jest.mock('../lib/redis', () => ({
     incr: jest.fn().mockResolvedValue(1),
     expire: jest.fn().mockResolvedValue(1),
   },
-  // #1525: provide a redlock stub so SequenceNumberManager can acquire/release
+  // #1525: provide a redlock stub so submissions can acquire/release
   // distributed locks without a real Redis connection during unit tests.
   redlock: {
     acquire: jest.fn().mockResolvedValue({
@@ -92,6 +94,7 @@ jest.mock('../lib/redis', () => ({
       value: 'mock-lock-value',
       release: jest.fn().mockResolvedValue(undefined),
     }),
+    extend: jest.fn().mockResolvedValue({}),
     release: jest.fn().mockResolvedValue(undefined),
   },
 }));
@@ -108,8 +111,17 @@ jest.mock('../utils/logger', () => ({
 jest.mock('./metrics.service', () => ({
   metricsService: {
     incrementBatchPaymentOperation: jest.fn(),
+    incrementStellarSequenceConflict: jest.fn(),
+    incrementStellarSubmissionRetry: jest.fn(),
+    incrementStellarSubmissionUnknown: jest.fn(),
+    observeStellarAccountLock: jest.fn(),
   },
 }));
+
+const horizonRejection = (transaction: string) =>
+  Object.assign(new Error('Bad Request'), {
+    response: { status: 400, data: { extras: { result_codes: { transaction } } } },
+  });
 
 describe('BatchPaymentService', () => {
   let batchService: BatchPaymentService;
@@ -333,7 +345,7 @@ describe('BatchPaymentService', () => {
       // Fail first attempt, succeed on second
       mockServerInstance.submitTransaction = jest
         .fn()
-        .mockRejectedValueOnce(new Error('Sequence mismatch'))
+        .mockRejectedValueOnce(horizonRejection('tx_bad_seq'))
         .mockResolvedValue({
           hash: 'mock_retry_hash',
           feeCharged: '100',
@@ -349,19 +361,44 @@ describe('BatchPaymentService', () => {
       expect(mockServerInstance.submitTransaction).toHaveBeenCalledTimes(2);
     });
 
-    it('should fail after max retries', async () => {
+    it('should report a sequence conflict after max retries', async () => {
       const mockServerInstance = getMockServerInstance();
-      
       mockServerInstance.submitTransaction = jest
         .fn()
-        .mockRejectedValue(new Error('Network error'));
+        .mockRejectedValue(horizonRejection('tx_bad_seq'));
 
       await expect(
-        batchService.executeBatch({
-          payments: mockPayments,
-          sourceSecretKey: mockSecretKey,
-        })
-      ).rejects.toThrow('Batch payment failed after 2 attempts');
+        batchService.executeBatch({ payments: mockPayments, sourceSecretKey: mockSecretKey })
+      ).rejects.toMatchObject({ type: BatchErrorType.SEQUENCE_CONFLICT });
+      expect(mockServerInstance.submitTransaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('should never re-sign a batch whose outcome is unknown', async () => {
+      const mockServerInstance = getMockServerInstance();
+      mockServerInstance.submitTransaction = jest.fn().mockRejectedValue(new Error('Network error'));
+      (TransactionBuilder as unknown as jest.Mock).mockClear();
+
+      await expect(
+        batchService.executeBatch({ payments: mockPayments, sourceSecretKey: mockSecretKey })
+      ).rejects.toMatchObject({
+        type: BatchErrorType.OUTCOME_UNKNOWN,
+        details: { transactionHash: Buffer.from('mock-tx').toString('hex') },
+      });
+      expect(TransactionBuilder).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not submit when the account lock is unavailable', async () => {
+      const mockServerInstance = getMockServerInstance();
+      mockServerInstance.submitTransaction = jest.fn();
+      const { redlock } = jest.requireMock('../lib/redis');
+      redlock.acquire
+        .mockResolvedValueOnce({ release: jest.fn().mockResolvedValue(undefined) }) // batch-id lock
+        .mockRejectedValueOnce(new Error('Redis down'));
+
+      await expect(
+        batchService.executeBatch({ payments: mockPayments, sourceSecretKey: mockSecretKey })
+      ).rejects.toMatchObject({ type: BatchErrorType.ACCOUNT_BUSY });
+      expect(mockServerInstance.submitTransaction).not.toHaveBeenCalled();
     });
   });
 

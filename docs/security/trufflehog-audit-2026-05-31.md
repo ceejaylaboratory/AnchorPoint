@@ -7,7 +7,7 @@
 - Tool: TruffleHog `3.95.3`
 - Scans:
   - `trufflehog filesystem --json --no-update .`
-  - `trufflehog git --json --no-update file:///Users/DONALD/Desktop/Prosper%20space/AnchorPoint`
+  - Git history of the local checkout (the machine-specific path is intentionally omitted)
 
 ## Initial Findings
 
@@ -31,6 +31,10 @@ The finding was a hardcoded local PostgreSQL credential embedded in the Docker C
 After remediation:
 
 - `trufflehog filesystem --json --no-update .` reported `0` verified and `0` unverified findings in the current working tree.
-- `trufflehog git --json --no-update file:///Users/DONALD/Desktop/Prosper%20space/AnchorPoint` reported `0` verified findings and retained `1` unverified historical Postgres finding from commit `c9221b3808e38dee54559fec266c5bdf7f19453a`.
+- The history scan reported `0` verified findings and retained `1` unverified historical Postgres finding from commit `c9221b3808e38dee54559fec266c5bdf7f19453a`.
 
-No history rewrite was performed because the historical finding is an unverified local-development credential, not a verified live secret.
+The retained historical value was not verified as live during this audit. A
+secret-like history finding must still be triaged; if it may be active, revoke
+it and rotate dependent credentials before considering coordinated history
+cleanup. A rewrite is not a substitute for rotation and cannot erase copies
+already made by clones or hosting-provider caches. See [SECURITY.md](../../SECURITY.md).
