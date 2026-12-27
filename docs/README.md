@@ -10,6 +10,7 @@ This directory contains operational, security, deployment, and quality documenta
 
 ## Files
 
+- [`ENVIRONMENT_MATRIX.md`](./ENVIRONMENT_MATRIX.md) is the generated environment configuration matrix covering backend, dashboard, contracts/deployment, and Docker Compose variables for development, staging, and production, including `.env.example` parity checks.
 - [`PRODUCTION_READINESS.md`](./PRODUCTION_READINESS.md) contains the production launch checklist, environment contract, security gates, monitoring setup, and incident response procedures.
 - [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](./PRODUCTION_DEPLOYMENT_RUNBOOK.md) provides the step-by-step production deployment and rollback guide, including prerequisites, migrations, health checks, smoke tests, and Docker/Kubernetes/Terraform notes.
 - [`SLO.md`](./SLO.md) defines production service level objectives (availability, latency, transaction success, queue lag) and maps alerts to those SLOs.
