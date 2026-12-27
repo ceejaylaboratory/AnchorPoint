@@ -595,7 +595,7 @@ impl NftMetadataContract {
 
         env.storage().instance().set(&DataKey::NftMetadata(token_id), &metadata);
         env.events().publish(
-            (symbol_short!("royalty"), token_id),
+            (symbol_short!("royalty"), caller, token_id),
             (percentage, recipient),
         );
     }
@@ -1206,6 +1206,40 @@ mod tests {
         
         assert_eq!(recipient, to);
         assert_eq!(royalty, 500); // 5% of 10000
+    }
+
+    #[test]
+    fn test_set_royalty_emits_event() {
+        use soroban_sdk::{testutils::Events, vec, IntoVal};
+
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let royalty_recipient = Address::generate(&env);
+
+        let token_id = client.mint(
+            &admin,
+            &owner,
+            &String::from_str(&env, "Test NFT"),
+            &String::from_str(&env, "A test NFT"),
+            &String::from_str(&env, "ipfs://test"),
+            &500u32,
+            &true,
+        );
+        client.set_royalty(&owner, &token_id, &250u32, &royalty_recipient);
+
+        let events = env.events().all();
+        let last = events.get(events.len() - 1).unwrap();
+        assert_eq!(
+            vec![&env, last],
+            vec![
+                &env,
+                (
+                    client.address.clone(),
+                    (symbol_short!("royalty"), owner.clone(), token_id).into_val(&env),
+                    (250u32, royalty_recipient.clone()).into_val(&env),
+                ),
+            ]
+        );
     }
 
     #[test]
