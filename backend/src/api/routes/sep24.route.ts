@@ -8,8 +8,17 @@ import {
   normalizeAssetCode,
   SUPPORTED_ASSETS,
 } from '../../services/kyc.service';
+import { z } from 'zod';
 import prisma from '../../lib/prisma';
-import { isValidStellarPublicKey } from '../../utils/stellar-address';
+import { validate } from '../middleware/validate.middleware';
+import { resourceId } from '../schemas/common.schemas';
+import {
+  sep24FeeQuerySchema,
+  sep24InteractiveBodySchema,
+  sep24StatusBodySchema,
+  sep24StreamQuerySchema,
+  transactionLookupQuerySchema,
+} from '../schemas/sep.schemas';
 import { sep24MetricsMiddleware } from '../middleware/sep24-metrics.middleware';
 import { sepFlowMetricsMiddleware } from '../middleware/sep-flow-metrics.middleware';
 import { Sep24Service, Sep24MemoType } from '../../services/sep24.service';
@@ -36,18 +45,6 @@ const mockRedisClient = {
 };
 const redisService = new RedisService(mockRedisClient);
 const feeService = new FeeService(redisService);
-
-const ALLOWED_CALLBACK_PROTOCOLS = ['https:'];
-
-function isValidCallbackUrl(callback: unknown): boolean {
-  if (typeof callback !== 'string') return false;
-  try {
-    const url = new URL(callback);
-    return ALLOWED_CALLBACK_PROTOCOLS.includes(url.protocol);
-  } catch {
-    return false;
-  }
-}
 
 interface InteractiveRequest {
   asset_code: string;
@@ -89,14 +86,7 @@ const unsupportedAssetResponse = (assetCode: string) => ({
   error: `Asset ${assetCode} is not supported. Supported assets: ${SUPPORTED_ASSETS.join(', ')}`,
 });
 
-const invalidAccountResponse = () => ({
-  error: 'account must be a valid Stellar public key',
-});
-
 const getBaseInteractiveUrl = (): string => process.env.INTERACTIVE_URL || 'http://localhost:3000';
-
-const hasInvalidAccount = (account: unknown): boolean =>
-  account !== undefined && !isValidStellarPublicKey(account);
 
 // Helper to convert Date to Unix epoch seconds
 const toEpochSeconds = (date: Date | null | undefined): number | null => {
@@ -169,21 +159,10 @@ const toEpochSeconds = (date: Date | null | undefined): number | null => {
  *       400:
  *         description: Missing or invalid query parameters
  */
-router.get('/fee', (req: Request, res: Response) => {
+router.get('/fee', validate({ query: sep24FeeQuerySchema }), (req: Request, res: Response) => {
   const { asset_code, operation, amount: amountRaw } = req.query as Record<string, string>;
 
-  if (!asset_code) {
-    return res.status(400).json({ error: 'asset_code is required' });
-  }
-
-  if (!operation || (operation !== 'deposit' && operation !== 'withdrawal')) {
-    return res.status(400).json({ error: 'operation must be deposit or withdrawal' });
-  }
-
   const amount = parseFloat(amountRaw);
-  if (!amountRaw || !isFinite(amount) || amount < 0) {
-    return res.status(400).json({ error: 'amount must be a non-negative number' });
-  }
 
   try {
     const result = feeService.calculateSep24Fee(asset_code, operation as 'deposit' | 'withdrawal', amount);
@@ -229,12 +208,8 @@ router.get('/fee', (req: Request, res: Response) => {
  *       400:
  *         description: Missing transaction id parameter
  */
-router.get('/transaction/sse', (req: Request, res: Response) => {
+router.get('/transaction/sse', validate({ query: sep24StreamQuerySchema }), (req: Request, res: Response) => {
   const { id } = req.query as Record<string, string>;
-
-  if (!id) {
-    return res.status(400).json({ error: 'id query parameter is required' });
-  }
 
   // Set SSE headers
   res.setHeader('Content-Type', 'text/event-stream');
@@ -370,7 +345,7 @@ router.get('/transaction/sse', (req: Request, res: Response) => {
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.post('/transactions/deposit/interactive', async (req: Request, res: Response) => {
+router.post('/transactions/deposit/interactive', validate({ body: sep24InteractiveBodySchema }), async (req: Request, res: Response) => {
   const { asset_code, account, amount, lang = 'en', quote_id, redirect_url, on_change_callback, callback, memo, memo_type }: InteractiveRequest = req.body;
 
   const allowedDomains = process.env.SEP24_ALLOWED_CALLBACK_DOMAINS
@@ -390,23 +365,9 @@ router.post('/transactions/deposit/interactive', async (req: Request, res: Respo
     return res.status(400).json({ error: memoError });
   }
 
-  if (!asset_code) {
-    return res.status(400).json({
-      error: 'asset_code is required',
-    });
-  }
-
   const normalizedAssetCode = normalizeAssetCode(asset_code);
   if (!isSupportedAsset(normalizedAssetCode)) {
     return res.status(400).json(unsupportedAssetResponse(asset_code));
-  }
-
-  if (hasInvalidAccount(account)) {
-    return res.status(400).json(invalidAccountResponse());
-  }
-
-  if (callback !== undefined && !isValidCallbackUrl(callback)) {
-    return res.status(400).json({ error: 'callback must be a valid HTTPS URL' });
   }
 
   if (quote_id) {
@@ -514,7 +475,7 @@ router.post('/transactions/deposit/interactive', async (req: Request, res: Respo
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.post('/transactions/withdraw/interactive', async (req: Request, res: Response) => {
+router.post('/transactions/withdraw/interactive', validate({ body: sep24InteractiveBodySchema }), async (req: Request, res: Response) => {
   const { asset_code, account, amount, lang = 'en', quote_id, redirect_url, on_change_callback, callback, memo, memo_type }: InteractiveRequest = req.body;
 
   const allowedDomains = process.env.SEP24_ALLOWED_CALLBACK_DOMAINS
@@ -534,23 +495,9 @@ router.post('/transactions/withdraw/interactive', async (req: Request, res: Resp
     return res.status(400).json({ error: memoError });
   }
 
-  if (!asset_code) {
-    return res.status(400).json({
-      error: 'asset_code is required',
-    });
-  }
-
   const normalizedAssetCode = normalizeAssetCode(asset_code);
   if (!isSupportedAsset(normalizedAssetCode)) {
     return res.status(400).json(unsupportedAssetResponse(asset_code));
-  }
-
-  if (hasInvalidAccount(account)) {
-    return res.status(400).json(invalidAccountResponse());
-  }
-
-  if (callback !== undefined && !isValidCallbackUrl(callback)) {
-    return res.status(400).json({ error: 'callback must be a valid HTTPS URL' });
   }
 
   if (quote_id) {
@@ -631,7 +578,7 @@ router.post('/transactions/withdraw/interactive', async (req: Request, res: Resp
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get('/transaction', async (req: Request, res: Response) => {
+router.get('/transaction', validate({ query: transactionLookupQuerySchema }), async (req: Request, res: Response) => {
   const { id, stellar_transaction_id, external_transaction_id } = req.query as Record<string, string>;
 
   if (!id && !stellar_transaction_id && !external_transaction_id) {
@@ -722,23 +669,17 @@ router.get('/transaction', async (req: Request, res: Response) => {
  *       404:
  *         description: Transaction / callback not found
  */
-router.patch('/transactions/:id/status', async (req: Request, res: Response) => {
+router.patch('/transactions/:id/status', validate({ params: z.object({ id: resourceId() }), body: sep24StatusBodySchema }), async (req: Request, res: Response) => {
   const { id } = req.params;
   const { status, previous_status, callback: callbackOverride, claimable_balance_id } = req.body as {
-    status?: string;
+    status: string;
     previous_status?: string;
     callback?: string;
     claimable_balance_id?: string;
   };
 
-  if (!status || typeof status !== 'string') {
-    return res.status(400).json({ error: 'status is required' });
-  }
-
   const stored = await Sep24Service.getCallback(id);
-  const callbackUrl = (typeof callbackOverride === 'string' && isValidCallbackUrl(callbackOverride)
-    ? callbackOverride
-    : stored?.callbackUrl) ?? null;
+  const callbackUrl = callbackOverride ?? stored?.callbackUrl ?? null;
 
   if (!callbackUrl) {
     return res.status(404).json({

@@ -1,216 +1,24 @@
-import { Router, Request, Response, NextFunction } from 'express';
-import multer, { MulterError } from 'multer';
-import fs from 'fs';
-import path from 'path';
-import { z } from 'zod';
+import { Router } from 'express';
 import { sep12Controller } from '../controllers/sep12.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
+import {
+  kycUploadLimiter,
+  parseKycUpload,
+  persistKycDocuments,
+  requireOwnKycAccount,
+  validateKycDocuments,
+} from '../middleware/kyc-upload.middleware';
+import { kycWebhookSignatureMiddleware } from '../middleware/kyc-webhook.middleware';
 import { validate } from '../middleware/validate.middleware';
-import { isValidStellarPublicKey } from '../../utils/stellar-address';
-import { config } from '../../config/env';
-import { encryptStoredDocument } from '../../services/upload-store.service';
+import {
+  deleteCustomerParamsSchema,
+  getCustomerQuerySchema,
+  putCustomerBodySchema,
+  uploadConfirmBodySchema,
+  uploadUrlBodySchema,
+} from '../schemas/sep12.schemas';
 
 const router = Router();
-
-// Ensure upload directory exists
-const uploadDir = path.join(process.cwd(), 'uploads/kyc');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-
-/** Strips anything but alphanumerics/underscore/hyphen so it is safe to use as a filename component. */
-function sanitizeFilenameComponent(value: string, fallback: string): string {
-  const cleaned = value.replace(/[^a-zA-Z0-9_-]/g, '');
-  return cleaned.length > 0 ? cleaned.slice(0, 100) : fallback;
-}
-
-/** Only accepts a short, plain-ASCII extension; anything else (including path separators) is dropped. */
-function sanitizeExtension(originalname: string): string {
-  const ext = path.extname(originalname).toLowerCase();
-  return /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : '';
-}
-
-// Configure Multer for local disk storage
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, uploadDir);
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    const safeField = sanitizeFilenameComponent(file.fieldname, 'file');
-    const safeExt = sanitizeExtension(file.originalname);
-    cb(null, safeField + '-' + uniqueSuffix + safeExt);
-  }
-});
-
-const upload = multer({
-  storage,
-  limits: { 
-    fileSize: config.SEP12_MAX_FILE_SIZE_MB * 1024 * 1024,
-    files: 2, // Maximum 2 files per request to prevent DoS
-  },
-});
-
-/** Runs `upload.any()`, translating Multer's own errors (e.g. oversized files) into a 400 response. */
-function handleUpload(req: Request, res: Response, next: NextFunction) {
-  upload.any()(req, res, (err: unknown) => {
-    if (err instanceof MulterError) {
-      if (err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(400).json({
-          error: `File exceeds maximum allowed size of ${config.SEP12_MAX_FILE_SIZE_MB} MB`,
-        });
-      }
-      if (err.code === 'LIMIT_FILE_COUNT') {
-        return res.status(400).json({
-          error: 'Maximum 2 files allowed per request',
-        });
-      }
-      return res.status(400).json({ error: err.message });
-    }
-    if (err) {
-      return next(err);
-    }
-    return next();
-  });
-}
-
-/** Magic-number-verified content types accepted for KYC document uploads. */
-const ALLOWED_UPLOAD_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'application/pdf']);
-
-/**
- * Middleware: inspects the binary content (magic numbers) of files multer has
- * already written to disk, rejecting anything whose real content type is not
- * an allow-listed image/PDF format. Applied to PUT /customer after
- * `upload.any()`, so extension-spoofed or polyglot uploads (e.g. an
- * executable renamed to `.png`) are caught before the request reaches the
- * controller.
- */
-async function detectMimeType(filePath: string): Promise<string | null> {
-  try {
-    const buffer = Buffer.alloc(12);
-    const fd = await fs.promises.open(filePath, 'r');
-    await fd.read(buffer, 0, 12, 0);
-    await fd.close();
-    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
-    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
-    if (buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46) return 'application/pdf';
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-async function validateUploadedFileContent(req: Request, res: Response, next: NextFunction) {
-  const files = (req.files as Express.Multer.File[] | undefined) ?? [];
-  if (files.length === 0) {
-    return next();
-  }
-
-  const cleanup = () =>
-    Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => undefined)));
-
-  try {
-    for (const file of files) {
-      const mime = await detectMimeType(file.path);
-      if (!mime || !ALLOWED_UPLOAD_MIME_TYPES.has(mime)) {
-        await cleanup();
-        return res.status(400).json({
-          error: `File "${file.fieldname}" is not a supported document type. Accepted types: ${Array.from(ALLOWED_UPLOAD_MIME_TYPES).join(', ')}`,
-        });
-      }
-    }
-    return next();
-  } catch (error) {
-    await cleanup();
-    return res.status(400).json({ error: 'Failed to validate uploaded file content' });
-  }
-}
-
-/**
- * Middleware: encrypts every uploaded KYC document at rest (AES-256-GCM with
- * a KMS-wrapped data key) once its content has been validated. Plain-text
- * files are removed if encryption fails so nothing unencrypted is retained.
- */
-async function encryptUploadedFiles(req: Request, res: Response, next: NextFunction) {
-  const files = (req.files as Express.Multer.File[] | undefined) ?? [];
-  if (files.length === 0) {
-    return next();
-  }
-
-  try {
-    for (const file of files) {
-      await encryptStoredDocument(file.path);
-    }
-    return next();
-  } catch (error) {
-    await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => undefined)));
-    return res.status(500).json({ error: 'Failed to encrypt uploaded document' });
-  }
-}
-
-const stellarAccountSchema = z
-  .string()
-  .min(1, 'account is required')
-  .refine(isValidStellarPublicKey, { message: 'account must be a valid Stellar public key' });
-
-/** GET /customer — query params */
-export const getCustomerQuerySchema = z.object({
-  account: stellarAccountSchema,
-  memo: z.string().optional(),
-  memo_type: z.enum(['id', 'text', 'hash']).optional(),
-  type: z.string().optional(),
-  lang: z.string().optional(),
-});
-
-/** PUT /customer — request body (JSON / form fields after multer) */
-export const putCustomerBodySchema = z
-  .object({
-    account: stellarAccountSchema,
-    memo: z.string().optional(),
-    memo_type: z.enum(['id', 'text', 'hash']).optional(),
-    first_name: z.string().min(1).optional(),
-    last_name: z.string().min(1).optional(),
-    email_address: z.string().email('email_address must be a valid email').optional(),
-    mobile_number: z.string().optional(),
-    birth_date: z.string().optional(),
-    bank_account_number: z.string().optional(),
-    bank_number: z.string().optional(),
-    bank_phone_number: z.string().optional(),
-    tax_id: z.string().optional(),
-    tax_id_name: z.string().optional(),
-    address: z.string().optional(),
-    city: z.string().optional(),
-    state_or_province: z.string().optional(),
-    postal_code: z.string().optional(),
-    country_code: z.string().optional(),
-    ip_address: z.string().optional(),
-    photo_id_type: z.string().optional(),
-    photo_id_number: z.string().optional(),
-  })
-  .passthrough();
-
-/** DELETE /customer/:account — path params */
-export const deleteCustomerParamsSchema = z.object({
-  account: stellarAccountSchema,
-});
-
-/**
- * Middleware: validate file_size does not exceed SEP12_MAX_FILE_SIZE_MB.
- * Applied to POST /customer/upload-url before the controller.
- */
-function validateUploadFileSize(req: Request, res: Response, next: NextFunction) {
-  const fileSizeBytes = Number(req.body?.file_size);
-  const maxBytes = config.SEP12_MAX_FILE_SIZE_MB * 1024 * 1024;
-  if (!fileSizeBytes || isNaN(fileSizeBytes)) {
-    return res.status(400).json({ error: 'file_size is required' });
-  }
-  if (fileSizeBytes > maxBytes) {
-    return res.status(400).json({
-      error: `file_size exceeds maximum allowed size of ${config.SEP12_MAX_FILE_SIZE_MB} MB`,
-    });
-  }
-  return next();
-}
 
 /**
  * @swagger
@@ -371,6 +179,24 @@ function validateUploadFileSize(req: Request, res: Response, next: NextFunction)
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/SepError'
+ *       413:
+ *         description: File or form field too large
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/SepError'
+ *       415:
+ *         description: File is not a JPEG, PNG or PDF, or does not match its declared type
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/SepError'
+ *       429:
+ *         description: Too many KYC submissions for this account
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/SepError'
  *       500:
  *         description: Internal server error
  *         content:
@@ -381,10 +207,12 @@ function validateUploadFileSize(req: Request, res: Response, next: NextFunction)
 router.put(
   '/customer',
   authMiddleware,
-  handleUpload,
-  validateUploadedFileContent,
-  encryptUploadedFiles,
+  kycUploadLimiter,
+  parseKycUpload,
+  validateKycDocuments,
   validate({ body: putCustomerBodySchema }),
+  requireOwnKycAccount,
+  persistKycDocuments,
   sep12Controller.putCustomer.bind(sep12Controller)
 );
 
@@ -603,7 +431,14 @@ router.delete(
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.post('/customer/upload-url', authMiddleware, validateUploadFileSize, sep12Controller.getUploadUrl.bind(sep12Controller));
+router.post(
+  '/customer/upload-url',
+  authMiddleware,
+  kycUploadLimiter,
+  validate({ body: uploadUrlBodySchema }),
+  requireOwnKycAccount,
+  sep12Controller.getUploadUrl.bind(sep12Controller)
+);
 
 /**
  * @swagger
@@ -678,7 +513,13 @@ router.post('/customer/upload-url', authMiddleware, validateUploadFileSize, sep1
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.post('/customer/upload-confirm', authMiddleware, sep12Controller.confirmUpload.bind(sep12Controller));
+router.post(
+  '/customer/upload-confirm',
+  authMiddleware,
+  kycUploadLimiter,
+  validate({ body: uploadConfirmBodySchema }),
+  sep12Controller.confirmUpload.bind(sep12Controller)
+);
 
 /**
  * @swagger
@@ -691,7 +532,12 @@ router.post('/customer/upload-confirm', authMiddleware, sep12Controller.confirmU
  *         name: x-kyc-signature
  *         schema:
  *           type: string
- *         description: Provider signature over the JSON payload
+ *         description: "`sha256=<hex>` HMAC-SHA256 of `<timestamp>.<raw body>` keyed with KYC_WEBHOOK_SECRET. `t=<timestamp>,v1=<hex>` is also accepted, in this header or in Persona-Signature."
+ *       - in: header
+ *         name: x-kyc-timestamp
+ *         schema:
+ *           type: string
+ *         description: Unix time in seconds. Must be within five minutes of the server clock.
  *     requestBody:
  *       required: true
  *       content:
@@ -709,7 +555,7 @@ router.post('/customer/upload-confirm', authMiddleware, sep12Controller.confirmU
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  *       401:
- *         description: Invalid signature
+ *         description: Missing, invalid or expired signature
  *         content:
  *           application/json:
  *             schema:
@@ -727,6 +573,6 @@ router.post('/customer/upload-confirm', authMiddleware, sep12Controller.confirmU
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.post('/webhook', sep12Controller.handleWebhook.bind(sep12Controller));
+router.post('/webhook', kycWebhookSignatureMiddleware, sep12Controller.handleWebhook.bind(sep12Controller));
 
 export default router;

@@ -48,7 +48,7 @@ export const purgeSoftDeletedKycCustomers = async (
 export const queueKycDocumentPurge = async (userId: string): Promise<void> => {
   const redis = await import('../lib/redis').then((m) => m.redis);
   const job = JSON.stringify({ userId, queuedAt: new Date().toISOString() });
-  await redis.lPush(KYC_DOCUMENT_PURGE_QUEUE, job);
+  await redis.lpush(KYC_DOCUMENT_PURGE_QUEUE, job);
   logger.info('KYC document purge job queued', { userId });
 };
 
@@ -61,7 +61,7 @@ export const processKycDocumentPurgeQueue = async (): Promise<number> => {
   let processed = 0;
 
   while (true) {
-    const job = await redis.rPop(KYC_DOCUMENT_PURGE_QUEUE);
+    const job = await redis.rpop(KYC_DOCUMENT_PURGE_QUEUE);
     if (!job) break;
 
     try {

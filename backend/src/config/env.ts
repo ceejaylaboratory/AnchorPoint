@@ -295,7 +295,6 @@ const envSchema = z.object({
   SENTRY_ENVIRONMENT: z.string().min(1).optional(),
   SENTRY_RELEASE: z.string().min(1).optional(),
 }).superRefine((data, ctx) => {
-=======
   if (data.KEY_MANAGEMENT_BACKEND === 'aws-kms' && !data.KMS_KEY_ID && !data.AWS_KMS_KEY_ARN) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

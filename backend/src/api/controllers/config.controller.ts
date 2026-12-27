@@ -1,4 +1,6 @@
 import { Request, Response } from 'express';
+import { ZodError } from 'zod';
+import { getRequestId, validationErrorBody } from '../../utils/api-error';
 import configService from '../../services/config.service';
 import adminAuditService, { AdminAuditAction, AuditActor } from '../../services/admin-audit.service';
 import logger from '../../utils/logger';
@@ -80,8 +82,8 @@ export const updateConfig = async (req: Request, res: Response) => {
     });
   } catch (error) {
     logger.error('Error updating config:', error);
-    if (error instanceof Error && error.name === 'ZodError') {
-      res.status(400).json({ status: 'error', message: 'Validation failed', errors: JSON.parse(error.message) });
+    if (error instanceof ZodError) {
+      res.status(400).json({ status: 'error', errors: error.issues, ...validationErrorBody(error, getRequestId(req, res)) });
     } else {
       res.status(500).json({ status: 'error', message: 'Failed to update configuration' });
     }
@@ -101,8 +103,8 @@ export const updateUiConfig = async (req: Request, res: Response) => {
     });
   } catch (error) {
     logger.error('Error updating UI config:', error);
-    if (error instanceof Error && error.name === 'ZodError') {
-      res.status(400).json({ status: 'error', message: 'Validation failed', errors: JSON.parse(error.message) });
+    if (error instanceof ZodError) {
+      res.status(400).json({ status: 'error', errors: error.issues, ...validationErrorBody(error, getRequestId(req, res)) });
     } else {
       res.status(500).json({ status: 'error', message: 'Failed to update UI configuration' });
     }

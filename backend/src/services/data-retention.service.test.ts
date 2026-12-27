@@ -4,8 +4,8 @@ import prisma from '../lib/prisma';
 jest.mock('../lib/prisma');
 jest.mock('../lib/redis', () => ({
   redis: {
-    lPush: jest.fn().mockResolvedValue(1),
-    rPop: jest.fn().mockResolvedValue(null),
+    lpush: jest.fn().mockResolvedValue(1),
+    rpop: jest.fn().mockResolvedValue(null),
   },
 }));
 jest.mock('../services/storage-provider.service', () => ({
@@ -53,7 +53,7 @@ describe('Data Retention Service', () => {
       const { redis } = await import('../lib/redis');
       await queueKycDocumentPurge('user-123');
 
-      expect(redis.lPush).toHaveBeenCalledWith(
+      expect(redis.lpush).toHaveBeenCalledWith(
         'kyc_document_purge',
         expect.stringContaining('user-123')
       );
@@ -63,7 +63,7 @@ describe('Data Retention Service', () => {
   describe('processKycDocumentPurgeQueue', () => {
     it('should process and return count', async () => {
       const { redis } = await import('../lib/redis');
-      (redis.rPop as jest.Mock)
+      (redis.rpop as jest.Mock)
         .mockResolvedValueOnce(JSON.stringify({ userId: 'user-123' }))
         .mockResolvedValueOnce(null);
 

@@ -131,6 +131,12 @@ const prismaMock = {
       }
       return null;
     }),
+    updateMany: jest.fn(async ({ where, data }: { where: { userId: string }; data: { deletedAt: Date } }) => {
+      const existing = kycByUserId.get(where.userId) as (StoredKycCustomer & { deletedAt?: Date }) | undefined;
+      if (!existing || existing.deletedAt) return { count: 0 };
+      Object.assign(existing, data);
+      return { count: 1 };
+    }),
     delete: jest.fn(async ({ where }: { where: { userId: string } }) => {
       const existing = kycByUserId.get(where.userId);
       if (existing) {
@@ -142,12 +148,19 @@ const prismaMock = {
   },
 };
 
+jest.mock('../services/data-retention.service', () => ({
+  ...jest.requireActual('../services/data-retention.service'),
+  queueKycDocumentPurge: jest.fn().mockResolvedValue(undefined),
+}));
+
 jest.mock('../lib/prisma', () => ({
   __esModule: true,
   default: prismaMock,
 }));
 
 import sep12Router from '../api/routes/sep12.route';
+import { computeWebhookSignature } from '../api/middleware/webhook-signature.middleware';
+import { config } from '../config/env';
 
 // ─── Test app ──────────────────────────────────────────────────────────────
 // Mount the SEP-12 router without SEP-10 auth so tests focus on KYC flow.
@@ -161,6 +174,22 @@ function buildApp(): Express {
 }
 
 const app = buildApp();
+
+const WEBHOOK_SECRET = 'kyc-webhook-test-secret';
+config.KYC_WEBHOOK_SECRET = WEBHOOK_SECRET;
+
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+/** Sends a provider callback signed the way docs/WEBHOOK_SIGNATURES.md describes. */
+const postSignedWebhook = (
+  body: Record<string, unknown>,
+  { timestamp = nowSeconds(), secret = WEBHOOK_SECRET } = {}
+) =>
+  request(app)
+    .post('/sep12/webhook')
+    .set('x-kyc-timestamp', String(timestamp))
+    .set('x-kyc-signature', computeWebhookSignature(JSON.stringify(body), secret, String(timestamp)))
+    .send(body);
 
 const TEST_ACCOUNT = 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K';
 
@@ -305,21 +334,117 @@ describe('POST /sep12/webhook', () => {
     process.env.KYC_PROVIDER = 'mock';
   });
 
-  it('returns 401 for an invalid webhook signature', async () => {
-    const res = await request(app)
-      .post('/sep12/webhook')
-      .set('x-kyc-signature', 'bad-signature')
-      .send({ providerRef: 'mock_abc', status: 'accepted' });
+  describe('signature verification', () => {
+    let customerId: string;
 
-    expect(res.status).toBe(401);
-    expect(res.body.error).toBe('Invalid signature');
+    beforeEach(async () => {
+      await request(app).put('/sep12/customer').send(validCustomer);
+      customerId = usersByPublicKey.get(TEST_ACCOUNT)!.id;
+    });
+
+    const event = { account: TEST_ACCOUNT, status: 'accepted' };
+    const expectUnchanged = () =>
+      expect(kycByUserId.get(customerId)!.status).toBe(KYCStatus.PENDING);
+
+    it('rejects an unsigned request', async () => {
+      const res = await request(app).post('/sep12/webhook').send(event);
+
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe('missing_signature');
+      expectUnchanged();
+    });
+
+    it('rejects a request without a timestamp', async () => {
+      const res = await request(app)
+        .post('/sep12/webhook')
+        .set('x-kyc-signature', computeWebhookSignature(JSON.stringify(event), WEBHOOK_SECRET, ''))
+        .send(event);
+
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe('missing_timestamp');
+      expectUnchanged();
+    });
+
+    it('rejects a signature made with another secret', async () => {
+      const res = await postSignedWebhook(event, { secret: 'not-the-secret' });
+
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe('invalid_signature');
+      expectUnchanged();
+    });
+
+    it('rejects a body that was changed after signing', async () => {
+      const timestamp = String(nowSeconds());
+      const signed = JSON.stringify({ ...event, status: 'rejected' });
+      const res = await request(app)
+        .post('/sep12/webhook')
+        .set('x-kyc-timestamp', timestamp)
+        .set('x-kyc-signature', computeWebhookSignature(signed, WEBHOOK_SECRET, timestamp))
+        .send(event);
+
+      expect(res.status).toBe(401);
+      expectUnchanged();
+    });
+
+    it('rejects a replayed request with a correctly signed but stale timestamp', async () => {
+      const res = await postSignedWebhook(event, { timestamp: nowSeconds() - 301 });
+
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe('timestamp_too_old');
+      expectUnchanged();
+    });
+
+    it('rejects an old signature sent with a fresh timestamp', async () => {
+      const res = await request(app)
+        .post('/sep12/webhook')
+        .set('x-kyc-timestamp', String(nowSeconds()))
+        .set(
+          'x-kyc-signature',
+          computeWebhookSignature(JSON.stringify(event), WEBHOOK_SECRET, String(nowSeconds() - 600))
+        )
+        .send(event);
+
+      expect(res.status).toBe(401);
+      expectUnchanged();
+    });
+
+    it('no longer accepts the fixed signature of the mock provider', async () => {
+      const res = await request(app)
+        .post('/sep12/webhook')
+        .set('x-kyc-timestamp', String(nowSeconds()))
+        .set('x-kyc-signature', 'mock-valid-signature')
+        .send(event);
+
+      expect(res.status).toBe(401);
+      expectUnchanged();
+    });
+
+    it('rejects every request while no secret is configured', async () => {
+      config.KYC_WEBHOOK_SECRET = undefined;
+      try {
+        const res = await postSignedWebhook(event);
+        expect(res.status).toBe(401);
+        expectUnchanged();
+      } finally {
+        config.KYC_WEBHOOK_SECRET = WEBHOOK_SECRET;
+      }
+    });
+
+    it('accepts the composite Persona-Signature header and updates the customer', async () => {
+      const timestamp = String(nowSeconds());
+      const digest = computeWebhookSignature(JSON.stringify(event), WEBHOOK_SECRET, timestamp);
+      const res = await request(app)
+        .post('/sep12/webhook')
+        .set('Persona-Signature', `t=${timestamp},v1=${digest.replace('sha256=', '')}`)
+        .send(event);
+
+      expect(res.status).toBe(200);
+      expect(kycByUserId.get(customerId)!.status).toBe(KYCStatus.ACCEPTED);
+    });
   });
 
   it('returns 404 when the customer cannot be resolved', async () => {
-    const res = await request(app)
-      .post('/sep12/webhook')
-      .set('x-kyc-signature', 'mock-valid-signature')
-      .send({ providerRef: 'mock_unknown', status: 'accepted' });
+    const res = await postSignedWebhook({ providerRef: 'mock_unknown', status: 'accepted' });
 
     expect(res.status).toBe(404);
     expect(res.body.error).toBe('Customer not found');
@@ -332,10 +457,7 @@ describe('POST /sep12/webhook', () => {
     const user = usersByPublicKey.get(TEST_ACCOUNT)!;
     const kyc = kycByUserId.get(user.id)!;
 
-    const res = await request(app)
-      .post('/sep12/webhook')
-      .set('x-kyc-signature', 'mock-valid-signature')
-      .send({ providerRef: kyc.providerRef, status: 'accepted' });
+    const res = await postSignedWebhook({ providerRef: kyc.providerRef, status: 'accepted' });
 
     expect(res.status).toBe(200);
     expect(kycByUserId.get(user.id)!.status).toBe(KYCStatus.ACCEPTED);
@@ -345,10 +467,7 @@ describe('POST /sep12/webhook', () => {
     await request(app).put('/sep12/customer').send(validCustomer);
     const user = usersByPublicKey.get(TEST_ACCOUNT)!;
 
-    const res = await request(app)
-      .post('/sep12/webhook')
-      .set('x-kyc-signature', 'mock-valid-signature')
-      .send({ account: TEST_ACCOUNT, status: 'rejected' });
+    const res = await postSignedWebhook({ account: TEST_ACCOUNT, status: 'rejected' });
 
     expect(res.status).toBe(200);
     expect(kycByUserId.get(user.id)!.status).toBe(KYCStatus.REJECTED);
@@ -364,19 +483,20 @@ describe('DELETE /sep12/customer/:account', () => {
     process.env.KYC_PROVIDER = 'mock';
   });
 
-  it('returns 200 and removes the KYC record', async () => {
+  it('returns 200 and hides the KYC record', async () => {
     await request(app).put('/sep12/customer').send(validCustomer);
     const user = usersByPublicKey.get(TEST_ACCOUNT)!;
     expect(kycByUserId.has(user.id)).toBe(true);
 
     const res = await request(app).delete(`/sep12/customer/${TEST_ACCOUNT}`);
     expect(res.status).toBe(200);
-    expect(kycByUserId.has(user.id)).toBe(false);
+    const after = await request(app).get('/sep12/customer').query({ account: TEST_ACCOUNT });
+    expect(after.status).toBe(404);
   });
 
-  it('returns 200 even when the account has no KYC record', async () => {
+  it('returns 404 when the account has no KYC record', async () => {
     const res = await request(app).delete(`/sep12/customer/${TEST_ACCOUNT}`);
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
   });
 });
 
@@ -396,10 +516,7 @@ describe('SEP-12 KYC lifecycle', () => {
     const user = usersByPublicKey.get(TEST_ACCOUNT)!;
     const kyc = kycByUserId.get(user.id)!;
 
-    const webhook = await request(app)
-      .post('/sep12/webhook')
-      .set('x-kyc-signature', 'mock-valid-signature')
-      .send({ providerRef: kyc.providerRef, status: 'accepted' });
+    const webhook = await postSignedWebhook({ providerRef: kyc.providerRef, status: 'accepted' });
     expect(webhook.status).toBe(200);
 
     kyc.firstName = 'iv|encrypted-first';

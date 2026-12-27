@@ -242,7 +242,7 @@ describe('Admin versioned fee schedule routes (#1348)', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBeDefined();
-    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(res.body.code).toBe('VALIDATION_ERROR');
     expect(prisma.feeSchedule.create).not.toHaveBeenCalled();
   });
 
@@ -259,7 +259,7 @@ describe('Admin versioned fee schedule routes (#1348)', () => {
       });
 
     expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(res.body.code).toBe('VALIDATION_ERROR');
   });
 
   it('lists versioned fee schedules', async () => {

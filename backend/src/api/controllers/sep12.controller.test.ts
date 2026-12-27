@@ -27,7 +27,6 @@ const prismaMock = {
 const providerMock = {
   providerName: 'mock',
   submitCustomer: jest.fn(),
-  verifyWebhookSignature: jest.fn(),
   parseWebhook: jest.fn(),
 };
 
@@ -69,7 +68,13 @@ jest.mock('../../config/env', () => ({
   __esModule: true,
   config: {
     SEP12_MAX_FILE_SIZE_MB: 10,
+    UPLOAD_URL_EXPIRY_SECONDS: 300,
   },
+}));
+
+jest.mock('../../services/data-retention.service', () => ({
+  ...jest.requireActual('../../services/data-retention.service'),
+  queueKycDocumentPurge: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../../utils/logger', () => ({
@@ -194,6 +199,25 @@ describe('Sep12Controller', () => {
 
       expect(res.status).toHaveBeenCalledWith(400);
       expect(res.json).toHaveBeenCalledWith({ error: 'account, field_name, content_type, and file_size are required' });
+    });
+
+    it('refuses to issue an upload URL for another account', async () => {
+      const req = {
+        method: 'POST',
+        body: {
+          account: VALID_ACCOUNT,
+          field_name: 'id_photo_front',
+          content_type: 'image/jpeg',
+          file_size: '1000000',
+        },
+        user: { publicKey: 'GOTHER' },
+      } as unknown as Request;
+      const res = makeRes();
+
+      await sep12Controller.getUploadUrl(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(uploadStoreMock.create).not.toHaveBeenCalled();
     });
 
     it('returns 400 when content type is invalid', async () => {
@@ -620,8 +644,7 @@ describe('Sep12Controller', () => {
         'image/jpeg',
         expiresAt
       );
-      const storageKey = `kyc/${VALID_ACCOUNT}/id_photo_front/${record.uploadId}`;
-      uploadStore.setStorageKey(record.uploadId, storageKey);
+      const { storageKey } = record;
       uploadStore.setStatus(record.uploadId, 'COMPLETED');
 
       const req = {
@@ -717,8 +740,7 @@ describe('Sep12Controller', () => {
         'image/jpeg',
         expiresAt
       );
-      const storageKey = `kyc/${VALID_ACCOUNT}/id_photo_front/${record.uploadId}`;
-      uploadStore.setStorageKey(record.uploadId, storageKey);
+      const { storageKey } = record;
       uploadStore.setStatus(record.uploadId, 'COMPLETED');
 
       const req = {
@@ -758,8 +780,7 @@ describe('Sep12Controller', () => {
         'image/jpeg',
         expiresAt
       );
-      const storageKey = `kyc/${VALID_ACCOUNT}/id_photo_front/${record.uploadId}`;
-      uploadStore.setStorageKey(record.uploadId, storageKey);
+      const { storageKey } = record;
       uploadStore.setStatus(record.uploadId, 'COMPLETED');
 
       prismaMock.user.findUnique.mockResolvedValue({ id: 'u1', publicKey: VALID_ACCOUNT });
@@ -828,7 +849,6 @@ describe('Sep12Controller', () => {
 
   it('updates customer KYC status via webhook providerRef lookup and dispatches a partner webhook', async () => {
     const req = {
-      headers: { 'x-kyc-signature': 'mock-valid-signature' },
       body: { providerRef: 'mock_abc', status: 'accepted' },
     } as unknown as Request;
     const res = makeRes();
@@ -848,7 +868,6 @@ describe('Sep12Controller', () => {
       updatedAt: new Date('2026-03-30T10:05:00.000Z'),
     };
 
-    providerMock.verifyWebhookSignature.mockReturnValue(true);
     providerMock.parseWebhook.mockReturnValue({
       providerRef: 'mock_abc',
       status: 'ACCEPTED',
@@ -892,7 +911,6 @@ describe('Sep12Controller', () => {
 
   it('updates customer KYC status to REJECTED via webhook and includes rejection reasons in webhook dispatch', async () => {
     const req = {
-      headers: { 'x-kyc-signature': 'mock-valid-signature' },
       body: {
         providerRef: 'mock_rej_1',
         status: 'rejected',
@@ -916,7 +934,6 @@ describe('Sep12Controller', () => {
       updatedAt: new Date('2026-03-30T10:05:00.000Z'),
     };
 
-    providerMock.verifyWebhookSignature.mockReturnValue(true);
     providerMock.parseWebhook.mockReturnValue({
       providerRef: 'mock_rej_1',
       status: 'REJECTED',
@@ -947,12 +964,10 @@ describe('Sep12Controller', () => {
 
   it('does not dispatch a partner webhook when provider status is unchanged', async () => {
     const req = {
-      headers: { 'x-kyc-signature': 'mock-valid-signature' },
       body: { providerRef: 'mock_abc', status: 'accepted' },
     } as unknown as Request;
     const res = makeRes();
 
-    providerMock.verifyWebhookSignature.mockReturnValue(true);
     providerMock.parseWebhook.mockReturnValue({
       providerRef: 'mock_abc',
       status: 'ACCEPTED',
@@ -973,21 +988,6 @@ describe('Sep12Controller', () => {
     expect(prismaMock.kycCustomer.update).not.toHaveBeenCalled();
     expect(webhookServiceMock.sendKycStatusChanged).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(200);
-  });
-
-  it('rejects webhook with invalid signature', async () => {
-    const req = {
-      headers: { 'x-kyc-signature': 'bad' },
-      body: {},
-    } as unknown as Request;
-    const res = makeRes();
-
-    providerMock.verifyWebhookSignature.mockReturnValue(false);
-
-    await sep12Controller.handleWebhook(req, res);
-
-    expect(res.status).toHaveBeenCalledWith(401);
-    expect(prismaMock.kycCustomer.update).not.toHaveBeenCalled();
   });
 
   describe('confirmUpload', () => {
