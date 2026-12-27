@@ -43,6 +43,7 @@ import { WalletManager, toWalletSigningError } from './lib/wallet';
 import { I18nProvider, useTranslation, type Language } from './i18n/config';
 import { ThemeProvider, useTheme } from './contexts/ThemeContext';
 import { ToastContainer, useToastQueue } from './components/NotificationCenter';
+import { dashboardEnv, validateDashboardEnv } from './lib/env';
 
 export { useTheme };
 
@@ -97,7 +98,12 @@ const defaultUiConfig: UiConfig = {
   },
 };
 
-const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://localhost:3002';
+const apiBaseUrl = dashboardEnv.apiBaseUrl;
+const envWarnings = validateDashboardEnv();
+if (envWarnings.length && import.meta.env.PROD) {
+  // eslint-disable-next-line no-console
+  console.warn('[dashboard env]', ...envWarnings);
+}
 const darkSurface = '#020617';
 const lightText = '#ffffff';
 const fallbackPrimaryText = '#93c5fd';
@@ -181,6 +187,8 @@ const AppShell = () => {
   const [sessionLocked, setSessionLocked] = useState(false);
   // The view to restore once the user unlocks after an inactivity lock.
   const lockedTabRef = useRef<string | null>(null);
+  // The view to restore after a token re-authentication round-trip.
+  const reauthReturnTabRef = useRef<string | null>(null);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
 
@@ -334,6 +342,16 @@ const AppShell = () => {
     [t],
   );
 
+  const handleReauthStart = useCallback(() => {
+    reauthReturnTabRef.current = activeTabRef.current;
+  }, []);
+
+  const handleReauthenticated = useCallback(() => {
+    const returnTab = reauthReturnTabRef.current;
+    reauthReturnTabRef.current = null;
+    if (returnTab) setActiveTab(returnTab);
+  }, []);
+
   const handleConnectWallet = async (walletId: string) => {
     setWalletStatus('connecting');
     setWalletError('');
@@ -429,7 +447,12 @@ const AppShell = () => {
         </div>
       </WalletModal>
 
-      <SessionTimeoutModal />
+      <SessionTimeoutModal
+        walletId={selectedWalletId}
+        publicKey={wallet?.publicKey}
+        onReauthStart={handleReauthStart}
+        onReauthenticated={handleReauthenticated}
+      />
 
       <InactivityWarningModal
         isOpen={inactivity.isWarning && wallet !== null}

@@ -12,6 +12,11 @@ on:
       - 'backend/**'
       - 'package.json'
       - 'package-lock.json'
+      - 'tools/check-env-docs.*'
+      - 'docs/ENVIRONMENT_MATRIX.md'
+      - '*.env.example'
+      - 'dashboard/.env.example'
+      - 'contracts/.env.example'
       - '.github/workflows/backend.yml'
   pull_request:
     branches: [main]
@@ -32,6 +37,26 @@ defaults:
     working-directory: backend
 
 jobs:
+  env-docs-parity:
+    name: Environment docs / .env.example parity
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate environment docs parity
+        run: npm run validate-env-parity
+
+      - name: Test environment docs checker
+        run: npm run test:env-docs
+
   changes:
     name: Detect backend changes
     runs-on: ubuntu-latest
@@ -219,7 +244,7 @@ jobs:
 
   backend-ci:
     name: Backend CI
-    needs: [changes, quality, test, migrations]
+    needs: [env-docs-parity, changes, quality, test, migrations]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -7,6 +7,7 @@ import { idParams } from '../schemas/common.schemas';
 import { stellarService } from '../../services/stellar.service';
 import { submissionLimiter } from '../middleware/rate-limit.middleware';
 import { emitTxUpdated, emitTransactionStatusUpdate } from '../../lib/socket';
+import adminAuditService from '../../services/admin-audit.service';
 
 
 const router = Router();
@@ -260,6 +261,11 @@ router.post('/submit', authMiddleware, submissionLimiter, validate({ body: submi
 
   try {
     const result = await stellarService.submitTransaction(xdr);
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      targetEntity: `stellar_transaction:${result.hash}`,
+      metadata: { operation: 'submit_xdr', ledger: result.ledger },
+    });
     res.json({
       status: 'success',
       data: {
@@ -314,6 +320,8 @@ const statusUpdateSchema = z.object({
  *         description: Unauthorized
  *       404:
  *         description: Transaction not found
+ *       409:
+ *         description: The transaction is managed by the SEP-24 flow
  */
 router.patch('/:id/status', authMiddleware, validate({ params: idParams(), body: statusUpdateSchema }), async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
@@ -331,9 +339,25 @@ router.patch('/:id/status', authMiddleware, validate({ params: idParams(), body:
       return res.status(404).json({ status: 'error', message: 'Transaction not found' });
     }
 
+    // SEP-24 transactions follow a state machine that this endpoint would bypass.
+    if (existing.sep24RequestKey) {
+      return res.status(409).json({
+        status: 'error',
+        code: 'SEP24_STATUS_MANAGED',
+        message: 'The status of a SEP-24 transaction cannot be changed through this endpoint',
+      });
+    }
+
     const tx = await prisma.transaction.update({
       where: { id },
       data: { status },
+    });
+
+    await adminAuditService.recordRequest(req, {
+      action: 'TRANSACTION_STATUS_UPDATE',
+      targetEntity: `transaction:${id}`,
+      before: { status: existing.status },
+      after: { status: tx.status },
     });
 
     emitTxUpdated({ id: tx.id, status: tx.status, assetCode: tx.assetCode, amount: tx.amount, type: tx.type });

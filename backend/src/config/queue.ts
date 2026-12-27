@@ -43,6 +43,7 @@ export const defaultQueueOptions: QueueOptions = {
     },
     removeOnFail: {
       age: 7 * 24 * 3600, // Keep failed jobs for 7 days
+      count: 500, // Cap retained failed jobs to prevent unbounded Redis growth
     },
   },
 };
@@ -116,6 +117,22 @@ export const jobTypeConfigs: Record<string, Partial<JobsOptions>> = {
       delay: 1000,
     },
     priority: JobPriority.LOW,
+  },
+  KYC_EXPIRY: {
+    attempts: 3,
+    backoff: {
+      type: 'exponential',
+      delay: 5000,
+    },
+    priority: JobPriority.LOW,
+  },
+  FEE_REPORT: {
+    attempts: 3,
+    backoff: {
+      type: 'exponential',
+      delay: 3000,
+    },
+    priority: JobPriority.NORMAL,
   },
 };
 

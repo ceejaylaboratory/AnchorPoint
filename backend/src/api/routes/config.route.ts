@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { requireRole } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate.middleware';
 import { configAuditLogsQuerySchema, configVersionParamsSchema } from '../schemas/payments.schemas';
 import { getConfig, getUiConfig, getHistory, updateConfig, updateUiConfig, rollbackConfig, getAuditLogs } from '../controllers/config.controller';
@@ -79,8 +80,10 @@ router.get('/history', getHistory);
  *         description: Audit logs retrieved
  *       401:
  *         description: Unauthorized
+ *       403:
+ *         description: Admin role required
  */
-router.get('/audit-logs', validate({ query: configAuditLogsQuerySchema }, { extra: { status: 'error' } }), getAuditLogs);
+router.get('/audit-logs', requireRole('SUPER_ADMIN', 'OPS', 'READ_ONLY'), validate({ query: configAuditLogsQuerySchema }, { extra: { status: 'error' } }), getAuditLogs);
 
 /**
  * @swagger

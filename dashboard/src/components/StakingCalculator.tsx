@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import { Coins, Fuel, LockKeyhole, Percent, RefreshCw, TrendingUp } from 'lucide-react';
 import { Modal } from './Modal';
+import { formatCryptoAmount } from '../lib/amountFormat';
 
 export const LOCK_DURATION_OPTIONS = [30, 90, 180, 365] as const;
 export type LockDurationDays = (typeof LOCK_DURATION_OPTIONS)[number];
@@ -103,9 +104,10 @@ export function calculateProjectedRewards(
 }
 
 export const formatTokenAmount = (amount: number) =>
-  (Number.isFinite(amount) ? amount : 0).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+  formatCryptoAmount(Number.isFinite(amount) ? amount : 0, {
+    decimals: 2,
+    minDecimals: 2,
+    maxDecimals: 2,
   });
 
 export interface StakingCalculatorProps {

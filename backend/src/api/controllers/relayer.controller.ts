@@ -11,6 +11,7 @@ import {
   SignedTransactionRequest,
 } from '../../types/relayer.types';
 import logger from '../../utils/logger';
+import adminAuditService from '../../services/admin-audit.service';
 
 /**
  * POST /api/relayer/approve
@@ -70,6 +71,13 @@ export const submitApproval = async (
     const result = await runWithTransientRetry(() =>
       relayerService.processApprovalRequest(approvalRequest)
     );
+
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      targetEntity: `stellar_transaction:${result.transactionHash ?? 'none'}`,
+      result: result.success ? 'success' : 'failure',
+      metadata: { operation: 'relayer_approval', userPublicKey: approvalRequest.userPublicKey, spenderPublicKey: approvalRequest.spenderPublicKey, amount: approvalRequest.amount, error: result.error },
+    });
 
     if (result.success) {
       return res.status(200).json({
@@ -183,6 +191,13 @@ export const submitSignedTransaction = async (
 
     // Submit the transaction
     const result = await relayerService.submitSignedTransaction(signedTxRequest);
+
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      targetEntity: `stellar_transaction:${result.transactionHash ?? 'none'}`,
+      result: result.success ? 'success' : 'failure',
+      metadata: { operation: 'relayer_submit', error: result.error },
+    });
 
     if (result.success) {
       return res.status(200).json({
@@ -313,6 +328,13 @@ export const submitFeeBump = async (
       transactionXdr,
       networkPassphrase,
       maxFee,
+    });
+
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      targetEntity: `stellar_transaction:${result.transactionHash ?? 'none'}`,
+      result: result.success ? 'success' : 'failure',
+      metadata: { operation: 'relayer_fee_bump', error: result.error },
     });
 
     if (result.success) {

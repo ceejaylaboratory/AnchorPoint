@@ -3,6 +3,7 @@ import { CalendarClock, Lock, Unlock } from 'lucide-react';
 import { CopyableText } from './CopyableText';
 import { TableShortcutHints } from './TableShortcutHints';
 import { useTableRowKeyboardNavigation } from '../hooks/useKeyboardShortcuts';
+import { formatCryptoAmount } from '../lib/amountFormat';
 
 export type VestingSchedule = {
   id: string;
@@ -106,7 +107,7 @@ export const computeVestingProgress = (schedule: VestingSchedule, now: number): 
 };
 
 const formatAmount = (value: number, symbol: string) =>
-  `${value.toLocaleString('en-US', { maximumFractionDigits: 4 })} ${symbol}`;
+  `${formatCryptoAmount(value, { decimals: 4, minDecimals: 0, maxDecimals: 4 })} ${symbol}`;
 
 const formatDate = (timestamp: number) =>
   new Date(timestamp).toLocaleString('en-US', {

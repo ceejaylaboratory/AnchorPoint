@@ -15,6 +15,7 @@ import { storePreviousJwtSecret } from '../lib/jwt-key-state';
 import configService from './config.service';
 import { reencryptStoredDocuments } from './upload-store.service';
 import logger from '../utils/logger';
+import { adminAuditService, systemActor } from './admin-audit.service';
 
 const HOT_WALLET_KEYS_CACHE_KEY = 'hot_wallet_keys';
 
@@ -70,6 +71,12 @@ export class KeyRotationService {
 
     logger.info('Starting automated key rotation');
     const result = await keyManagementService.rotateEncryptionKey();
+    await adminAuditService.recordConfigChange({
+      action: 'ENCRYPTION_KEY_ROTATE',
+      actor: systemActor('key-rotation'),
+      targetEntity: 'encryption_key',
+      metadata: { backend: result.backend, rotated: result.rotated, keyVersion: result.keyVersion },
+    });
 
     await cache.del(HOT_WALLET_KEYS_CACHE_KEY);
     this.refreshKeyMaterialInMemory();
@@ -110,9 +117,13 @@ export class KeyRotationService {
     }
 
     await storePreviousJwtSecret(currentSecret, gracePeriodSeconds);
-    await configService.updateConfig({
-      ...currentSettings,
-      JWT_SECRET: nextSecret,
+    const actor = systemActor('key-rotation');
+    await configService.updateConfig({ ...currentSettings, JWT_SECRET: nextSecret }, actor);
+    await adminAuditService.recordConfigChange({
+      action: 'JWT_KEY_ROTATE',
+      actor,
+      targetEntity: 'jwt_signing_key',
+      metadata: { gracePeriodSeconds },
     });
 
     logger.info('JWT signing key rotated', {

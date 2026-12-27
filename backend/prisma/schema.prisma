@@ -183,6 +183,10 @@ model Transaction {
   // SEP-24 claimable balance deposits to unfunded / no-trustline accounts
   claimableBalanceId  String?
 
+  // SEP-24 interactive requests only: hash identifying the request, so that
+  // concurrent duplicates cannot create a second transaction.
+  sep24RequestKey     String?        @unique
+
    @@index([userId])
    @@index([type])
    @@index([status])
@@ -289,6 +293,7 @@ model KycCustomer {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
+  documents   KycDocument[]
 
   @@index([provider, providerRef])
   @@index([userId])
@@ -367,7 +372,7 @@ model SystemConfig {
 // capturing who made the change, from where, and what changed.
 model AdminConfigAuditLog {
   id              String   @id @default(uuid())
-  action          String // CONFIG_UPDATE | CONFIG_UI_UPDATE | CONFIG_ROLLBACK
+  action          String // See AdminAuditAction in src/services/admin-audit.service.ts
   actorId         String? // Admin user id, when known
   actorEmail      String? // Admin email / api-key label, when known
   actorIp         String?
@@ -379,8 +384,17 @@ model AdminConfigAuditLog {
   changedKeys     String? // JSON array of changed top-level config keys
   diff            String? // JSON object: { key: { before, after } }
   metadata        String? // JSON object with any extra context
+  targetEntity    String? // Affected entity, e.g. `transaction:42`
+  requestId       String? // X-Request-Id of the originating request
   createdAt       DateTime @default(now())
 
+  // Hash chain, filled in by the "AdminConfigAuditLog_chain" database trigger.
+  sequence     Int?    @unique
+  hash         String? // SHA-256 over this row and previousHash
+  previousHash String?
+
+  @@index([targetEntity])
+  @@index([requestId])
   @@index([action])
   @@index([actorId])
   @@index([configVersion])
