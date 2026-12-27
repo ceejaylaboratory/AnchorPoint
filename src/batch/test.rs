@@ -2,7 +2,7 @@
 
 use super::{
     checked_cost, BatchError, BatchExecutor, BatchExecutorClient, BatchOp, BatchResult, Call,
-    CallWithRetry, OpStatus, RetryConfig, TransferOp, MAX_ESTIMATE_OPS,
+    CallWithRetry, OpStatus, RetryConfig, TransferOp, MAX_BATCH_CALLS, MAX_ESTIMATE_OPS,
 };
 use soroban_sdk::{
     contract, contractimpl, symbol_short, testutils::{Address as _, Events},
@@ -651,4 +651,85 @@ fn test_estimate_cost_panics_on_mul_overflow() {
 #[should_panic(expected = "estimate overflow")]
 fn test_estimate_cost_panics_on_add_overflow() {
     checked_cost(u64::MAX, 1, 1);
+}
+
+fn echo_calls(env: &Env, count: u32) -> Vec<Call> {
+    let mock_id = env.register(MockContract, ());
+    let mut calls = Vec::new(env);
+    for i in 0..count {
+        calls.push_back(Call {
+            contract: mock_id.clone(),
+            function: symbol_short!("echo"),
+            args: (i,).into_val(env),
+        });
+    }
+    calls
+}
+
+#[test]
+fn test_execute_batch_accepts_max_calls() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+    let client = setup(&env);
+    let caller = soroban_sdk::Address::generate(&env);
+
+    let results = client.execute_batch(&caller, &echo_calls(&env, MAX_BATCH_CALLS));
+    assert_eq!(results.len(), MAX_BATCH_CALLS);
+}
+
+#[test]
+fn test_execute_batch_rejects_more_than_max_calls() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let caller = soroban_sdk::Address::generate(&env);
+
+    assert_eq!(
+        client.try_execute_batch(&caller, &echo_calls(&env, MAX_BATCH_CALLS + 1)),
+        Err(Ok(BatchError::InvalidBatchSize.into()))
+    );
+    // The rejected batch did not consume a nonce.
+    assert_eq!(client.get_nonce(&caller), 0);
+}
+
+fn retry_calls(env: &Env, count: u32) -> Vec<CallWithRetry> {
+    let mut calls = Vec::new(env);
+    for call in echo_calls(env, count).iter() {
+        calls.push_back(CallWithRetry {
+            call,
+            retry: default_retry(1),
+        });
+    }
+    calls
+}
+
+#[test]
+fn test_execute_batch_with_retry_accepts_max_calls() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+    let client = setup(&env);
+    let caller = soroban_sdk::Address::generate(&env);
+
+    let result =
+        client.execute_batch_with_retry(&caller, &retry_calls(&env, MAX_BATCH_CALLS), &false);
+    assert_eq!(result.succeeded, MAX_BATCH_CALLS);
+    assert_eq!(result.failed, 0);
+}
+
+#[test]
+fn test_execute_batch_with_retry_rejects_more_than_max_calls() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let caller = soroban_sdk::Address::generate(&env);
+
+    let result = client.try_execute_batch_with_retry(
+        &caller,
+        &retry_calls(&env, MAX_BATCH_CALLS + 1),
+        &false,
+    );
+    assert_eq!(result.err(), Some(Ok(BatchError::InvalidBatchSize.into())));
+    assert_eq!(client.get_nonce(&caller), 0);
 }

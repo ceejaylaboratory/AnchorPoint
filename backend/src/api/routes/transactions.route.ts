@@ -3,6 +3,7 @@ import { z } from 'zod';
 import prisma from '../../lib/prisma';
 import { authMiddleware, AuthRequest } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate.middleware';
+import { idParams } from '../schemas/common.schemas';
 import { stellarService } from '../../services/stellar.service';
 import { submissionLimiter } from '../middleware/rate-limit.middleware';
 import { emitTxUpdated, emitTransactionStatusUpdate } from '../../lib/socket';
@@ -13,15 +14,15 @@ const router = Router();
 const querySchema = z.object({
   page: z.string().optional().transform(v => parseInt(v || '1', 10)).pipe(z.number().min(1)),
   limit: z.string().optional().transform(v => parseInt(v || '10', 10)).pipe(z.number().min(1).max(50)),
-  assetCode: z.string().optional(),
-  sender: z.string().optional(),
-  receiver: z.string().optional(),
-  memo: z.string().optional(),
-  cursor: z.string().optional(),
+  assetCode: z.string().max(12).optional(),
+  sender: z.string().max(64).optional(),
+  receiver: z.string().max(64).optional(),
+  memo: z.string().max(88).optional(),
+  cursor: z.string().max(128).optional(),
 });
 
-const submitSchema = z.object({
-  xdr: z.string().min(1, 'Transaction XDR is required'),
+const submitSchema = z.strictObject({
+  xdr: z.string().min(1, 'Transaction XDR is required').max(100_000, 'Transaction XDR is too large'),
 });
 
 
@@ -313,8 +314,10 @@ const statusUpdateSchema = z.object({
  *         description: Unauthorized
  *       404:
  *         description: Transaction not found
+ *       409:
+ *         description: The transaction is managed by the SEP-24 flow
  */
-router.patch('/:id/status', authMiddleware, validate({ body: statusUpdateSchema }), async (req: AuthRequest, res: Response) => {
+router.patch('/:id/status', authMiddleware, validate({ params: idParams(), body: statusUpdateSchema }), async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const { status } = req.body as { status: string };
   const publicKey = req.user!.publicKey;
@@ -328,6 +331,15 @@ router.patch('/:id/status', authMiddleware, validate({ body: statusUpdateSchema 
     const existing = await prisma.transaction.findFirst({ where: { id, userId: user.id } });
     if (!existing) {
       return res.status(404).json({ status: 'error', message: 'Transaction not found' });
+    }
+
+    // SEP-24 transactions follow a state machine that this endpoint would bypass.
+    if (existing.sep24RequestKey) {
+      return res.status(409).json({
+        status: 'error',
+        code: 'SEP24_STATUS_MANAGED',
+        message: 'The status of a SEP-24 transaction cannot be changed through this endpoint',
+      });
     }
 
     const tx = await prisma.transaction.update({

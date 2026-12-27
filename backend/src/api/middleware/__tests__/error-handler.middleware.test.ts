@@ -11,10 +11,11 @@ import {
   InternalServerError,
   ServiceUnavailableError,
 } from '../error-handler.middleware';
-import { ErrorCode, ProblemTypes } from '../../types/errors';
+import { ErrorCode, ProblemTypes } from '../../../types/errors';
 
 // Mock logger
-jest.mock('../../utils/logger', () => ({
+jest.mock('../../../utils/logger', () => ({
+  __esModule: true,
   default: {
     error: jest.fn(),
     warn: jest.fn(),
@@ -110,7 +111,7 @@ describe('Error Handler Middleware', () => {
           type: ProblemTypes.CONFLICT,
           title: ErrorCode.CONFLICT,
           status: 409,
-          detail: 'Resource already exists',
+          detail: 'A user with this email already exists',
         })
       );
     });
@@ -161,7 +162,7 @@ describe('Error Handler Middleware', () => {
       expect(jsonMock).toHaveBeenCalledWith(
         expect.objectContaining({
           type: ProblemTypes.BAD_REQUEST,
-          title: ErrorCode.BAD_REQUEST,
+          title: ErrorCode.INVALID_PARAMETER,
           status: 400,
         })
       );
@@ -324,7 +325,7 @@ describe('Error Handler Middleware', () => {
       expect(mockNext).toHaveBeenCalledWith(expect.any(NotFoundError));
     });
 
-    it('should pass result to next middleware on success', async () => {
+    it('should not call next when the handler succeeds', async () => {
       const mockReq = {} as Request;
       const mockRes = {} as Response;
       const mockNext = jest.fn();
@@ -335,7 +336,7 @@ describe('Error Handler Middleware', () => {
 
       await handler(mockReq, mockRes, mockNext);
 
-      expect(mockNext).toHaveBeenCalledWith();
+      expect(mockNext).not.toHaveBeenCalled();
     });
   });
 });

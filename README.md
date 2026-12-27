@@ -11,10 +11,14 @@ AnchorPoint is a premium, developer-first dashboard template designed for Stella
 ## Production Operations
 
 - [Service Level Objectives (SLOs)](docs/SLO.md) — availability, latency, transaction success rate, and queue lag targets, with alert-to-SLO mapping.
+- [Production Deployment Runbook](docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md) — step-by-step deploy, migrations, health checks, smoke tests, and rollback.
 - [Incident Response Runbook](docs/INCIDENT_RESPONSE_RUNBOOK.md) — severity levels, escalation paths, and communication procedures.
 
 ## Security
 
+- [Contract Deployment, Upgrade and Admin Runbook](docs/CONTRACT_DEPLOYMENT_RUNBOOK.md) — building, testing, deploying, initializing, upgrading and rolling back the Soroban contracts, with network config, admin keys and multisig.
+- [Contract Error Registry](docs/CONTRACT_ERRORS.md) — every contract's error codes and the rules for adding new ones.
+- [Token Interface Compatibility](docs/TOKEN_INTERFACE.md) — how `sep41-token` and `xlm_wrapper` compare with SEP-41, and their non-standard behavior.
 - [Key Management](docs/KEY_MANAGEMENT.md) — Stellar key types (signing, distribution, admin, contract admin), storage, access control, and rotation drills.
 - [KYC Encryption](docs/KYC_ENCRYPTION.md) — how customer PII is encrypted at rest and in transit.
 
@@ -138,6 +142,8 @@ docker compose -f docker-compose.testnet.yml down
 | Redis     | 6379 | Cache and session store        |
 
 ### Environment Variables
+
+See [`docs/ENVIRONMENT_MATRIX.md`](./docs/ENVIRONMENT_MATRIX.md) for the full environment matrix (development, staging, production) and every variable per component. Run `npm run validate-env-parity` to verify docs stay in sync with `.env.example` files.
 
 | Variable            | Required | Description |
 |---------------------|----------|-------------|
@@ -373,3 +379,8 @@ Master intuitive gameplay controls designed for both casual players and experien
 
 <!-- handsoff-issue-1662 -->
 - #1662: security(contracts): audit and prevent flash-loan price manipulation vulnerabilities in oracle feeds
+
+## API Documentation
+
+- [OpenAPI Spec](docs/openapi.json)
+- [OpenAPI Documentation Guide](docs/api-docs-guide.md) (run `npm run swagger:validate` in `backend/` to validate)

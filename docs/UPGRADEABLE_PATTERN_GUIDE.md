@@ -391,7 +391,46 @@ pub fn set_admin(env: Env, new_admin: Address) {
 
 ### 4. Time-Lock Considerations
 
-For critical contracts, consider implementing time-locks:
+`src/upgradeable` combines a 3-of-5 multisig with a timelock: an upgrade
+needs 3 of the 5 administrators' approvals **and** `UPGRADE_TIMELOCK_SECONDS`
+(48 hours) since `propose_upgrade`. Approvals can be collected during the
+delay; any administrator can `cancel_upgrade` until it executes.
+
+| Step | Call | Who | When |
+| --- | --- | --- | --- |
+| 1 | `propose_upgrade(admin, wasm_hash, required_schema_version, new_schema_version)` | any administrator (counts as approval 1) | t = 0 |
+| 2 | `approve_upgrade(admin)` | two more administrators | any time; executes immediately if t >= 48 h |
+| 3 | review `get_upgrade_proposal()` and the installed WASM | all administrators | during the delay |
+| 4 | `execute_approved_upgrade(admin)` | any administrator | t >= 48 h, with 3 approvals |
+| - | `cancel_upgrade(admin)` | any administrator | any time before execution |
+
+**Runbook**
+
+1. Install the new WASM and note its hash.
+2. Administrator A proposes:
+   ```bash
+   soroban contract invoke --id <contract_id> --source <admin_a> -- \
+     propose_upgrade --admin <admin_a> --new_wasm_hash <wasm_hash> \
+     --required_schema_version <current_schema> --new_schema_version <next_schema>
+   ```
+3. Two other administrators each verify the hash against the reviewed build
+   and approve:
+   ```bash
+   soroban contract invoke --id <contract_id> --source <admin_b> -- \
+     approve_upgrade --admin <admin_b>
+   ```
+4. Announce the scheduled execution time (`proposed_at` + 48 h, from
+   `get_upgrade_proposal`). If anything looks wrong during the delay, any
+   administrator runs `cancel_upgrade --admin <admin>`.
+5. After the delay, any administrator executes:
+   ```bash
+   soroban contract invoke --id <contract_id> --source <admin_c> -- \
+     execute_approved_upgrade --admin <admin_c>
+   ```
+6. Confirm `version` was incremented and `schema_version` matches
+   `new_schema_version`.
+
+A single-admin contract can use the same idea with a scheduled upgrade:
 
 ```rust
 pub fn schedule_upgrade(env: Env, new_wasm_hash: BytesN<32>, delay: u64) {
