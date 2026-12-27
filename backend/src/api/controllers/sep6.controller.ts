@@ -7,6 +7,7 @@ import { ASSETS } from '../../config/assets';
 import { computeAssetFee } from '../../services/fee.service';
 import { formatDecimal, toDecimal } from '../../utils/decimal';
 import logger from '../../utils/logger';
+import adminAuditService from '../../services/admin-audit.service';
 
 /**
  * GET /sep6/info
@@ -238,6 +239,12 @@ export const sep6Withdraw = async (req: AuthRequest, res: Response): Promise<Res
         },
         ...(callback_url ? { callbackUrl: callback_url } : {}),
       },
+    });
+
+    await adminAuditService.recordRequest(req, {
+      action: 'WITHDRAWAL_CREATE',
+      targetEntity: `transaction:${tx.id}`,
+      after: { status: 'PENDING', assetCode: code, amount: amount || '0', feeAmount: formatDecimal(feeAmount), type },
     });
 
     logger.info('SEP-6 withdrawal initiated', { transactionId: tx.id, assetCode: code, type });

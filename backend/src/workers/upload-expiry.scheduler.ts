@@ -5,6 +5,7 @@ import prisma from '../lib/prisma';
 import { pingHeartbeat } from '../lib/heartbeat';
 import logger from '../utils/logger';
 import { getRetentionCutoff, KYC_RETENTION_YEARS } from '../services/data-retention.service';
+import { adminAuditService, systemActor } from '../services/admin-audit.service';
 
 const TTL_DAYS = 30;
 
@@ -144,6 +145,11 @@ export class UploadExpiryScheduler {
         }
 
         await prisma.kycCustomer.delete({ where: { id: customer.id } });
+        await adminAuditService.recordConfigChange({
+          action: 'KYC_CUSTOMER_PURGE',
+          actor: systemActor('upload-expiry'),
+          targetEntity: `kyc_customer:${customer.id}`,
+        });
         purged++;
       } catch (error) {
         logger.error('Failed to purge KYC customer documents', { customerId: customer.id, error });

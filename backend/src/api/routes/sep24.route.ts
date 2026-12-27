@@ -33,6 +33,7 @@ import { RedisService } from '../../services/redis.service';
 import { redis } from '../../lib/redis';
 import { emitTransactionStatusUpdate } from '../../lib/socket';
 import { metricsService } from '../../services/metrics.service';
+import adminAuditService from '../../services/admin-audit.service';
 import { getRequestId } from '../../utils/api-error';
 import logger from '../../utils/logger';
 
@@ -693,7 +694,6 @@ router.patch('/transactions/:id/status', validate({ params: z.object({ id: resou
       claimableBalanceId: effectiveClaimableBalanceId,
       requestId: getRequestId(req, res),
     });
-
     if (!transition) {
       // Flows started without an account have no row; the partner is still notified.
       if (!callbackUrl) {
@@ -717,6 +717,13 @@ router.patch('/transactions/:id/status', validate({ params: z.object({ id: resou
 
     if (!transition || transition.changed) {
       if (updatedTransaction) {
+        await adminAuditService.recordRequest(req, {
+          action: 'TRANSACTION_STATUS_UPDATE',
+          targetEntity: `transaction:${id}`,
+          before: { status: previousStatus },
+          after: { status: updatedTransaction.status },
+          metadata: { flow: 'sep24', reportedPreviousStatus: previous_status ?? null },
+        });
         emitTransactionStatusUpdate(updatedTransaction.userId, {
           id: updatedTransaction.id,
           status: updatedTransaction.status,

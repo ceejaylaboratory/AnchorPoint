@@ -3,6 +3,7 @@ import { AuthRequest } from '../middleware/auth.middleware';
 import multisigService from '../../services/multisig.service';
 import logger from '../../utils/logger';
 import { MultisigStatus } from '@prisma/client';
+import adminAuditService from '../../services/admin-audit.service';
 
 export class MultisigController {
   /**
@@ -31,6 +32,12 @@ export class MultisigController {
         metadata,
       });
 
+      await adminAuditService.recordRequest(req, {
+        action: 'MULTISIG_TRANSACTION_CREATE',
+        targetEntity: `multisig_transaction:${transaction.id}`,
+        after: { status: transaction.status, threshold, requiredSigners },
+      });
+
       res.status(201).json({
         status: 'success',
         data: { transaction },
@@ -57,6 +64,12 @@ export class MultisigController {
         transactionId,
         signerPublicKey,
         signedEnvelopeXdr,
+      });
+
+      await adminAuditService.recordRequest(req, {
+        action: 'MULTISIG_TRANSACTION_SIGN',
+        targetEntity: `multisig_transaction:${transactionId}`,
+        after: { status: transaction.status },
       });
 
       res.json({
@@ -159,6 +172,12 @@ export class MultisigController {
 
       const transaction = await multisigService.submitTransaction(transactionId);
 
+      await adminAuditService.recordRequest(req, {
+        action: 'MULTISIG_TRANSACTION_SUBMIT',
+        targetEntity: `multisig_transaction:${transactionId}`,
+        after: { status: transaction.status },
+      });
+
       res.json({
         status: 'success',
         data: { transaction },
@@ -237,6 +256,12 @@ export class MultisigController {
         threshold,
       });
 
+      await adminAuditService.recordRequest(req, {
+        action: 'ADMIN_PROPOSAL_CREATE',
+        targetEntity: `admin_proposal:${proposal.id}`,
+        after: { status: proposal.status, actionType, payload, requiredSigners, threshold },
+      });
+
       res.status(201).json({
         status: 'success',
         data: { proposal },
@@ -281,6 +306,12 @@ export class MultisigController {
         signature
       );
 
+      await adminAuditService.recordRequest(req, {
+        action: 'ADMIN_PROPOSAL_APPROVE',
+        targetEntity: `admin_proposal:${proposalId}`,
+        after: { status: proposal.status },
+      });
+
       res.json({
         status: 'success',
         data: { proposal },
@@ -309,6 +340,13 @@ export class MultisigController {
         reason
       );
 
+      await adminAuditService.recordRequest(req, {
+        action: 'ADMIN_PROPOSAL_REJECT',
+        targetEntity: `admin_proposal:${proposalId}`,
+        after: { status: proposal.status },
+        metadata: { reason },
+      });
+
       res.json({
         status: 'success',
         data: { proposal },
@@ -334,6 +372,13 @@ export class MultisigController {
         proposalId,
         executorPublicKey
       );
+
+      await adminAuditService.recordRequest(req, {
+        action: 'ADMIN_PROPOSAL_EXECUTE',
+        targetEntity: `admin_proposal:${proposalId}`,
+        after: { status: result.proposal.status },
+        metadata: { actionType: result.proposal.actionType },
+      });
 
       res.json({
         status: 'success',

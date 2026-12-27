@@ -9,6 +9,7 @@ import { BatchPaymentService } from '../../services/batch-payment.service';
 import { BatchPaymentError, BatchErrorType } from '../../services/batch-payment.types';
 import logger from '../../utils/logger';
 import { config } from '../../config/env';
+import adminAuditService from '../../services/admin-audit.service';
 
 // Initialize batch payment service
 const batchService = new BatchPaymentService({
@@ -174,6 +175,12 @@ export const executeBatchPayments = async (
       timeoutInSeconds,
     });
 
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      targetEntity: `stellar_transaction:${result.transactionHash}`,
+      metadata: { operation: 'batch', payments: result.totalOps },
+    });
+
     res.status(200).json({
       success: true,
       data: result,
@@ -260,6 +267,11 @@ export const executeChunkedBatchPayments = async (
       encryptedKey,
       keyId
     );
+
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      metadata: { operation: 'batch_chunked', transactionHashes: results.map((r) => r.transactionHash) },
+    });
 
     const totalOps = results.reduce((sum, r) => sum + r.totalOps, 0);
     const totalFees = results.reduce((sum, r) => sum + r.feePaid, 0);
@@ -352,6 +364,12 @@ export const retryFailedPayments = async (
       encryptedKey,
       keyId
     );
+
+    await adminAuditService.recordRequest(req, {
+      action: 'PAYMENT_SUBMIT',
+      result: result.failed.length > 0 ? 'failure' : 'success',
+      metadata: { operation: 'batch_retry', succeeded: result.successful.length, failed: result.failed.length },
+    });
 
     const statusCode = result.failed.length > 0 ? 207 : 200;
 

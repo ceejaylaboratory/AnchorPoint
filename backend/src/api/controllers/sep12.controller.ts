@@ -11,6 +11,7 @@ import { storageProvider } from '../../services/storage-provider.service';
 import { UploadStorageError, uploadStore } from '../../services/upload-store.service';
 import { config } from '../../config/env';
 import { softDeleteKycCustomer, queueKycDocumentPurge } from '../../services/data-retention.service';
+import adminAuditService, { getAuditActor } from '../../services/admin-audit.service';
 
 type UploadedFiles = { [fieldname: string]: Array<{ path: string }> };
 
@@ -206,6 +207,15 @@ export class Sep12Controller {
         });
 
         if (nextDbStatus !== KYCStatus.PENDING) {
+          // The provider decides; the request that triggered it is linked by requestId.
+          await adminAuditService.recordConfigChange({
+            action: 'KYC_STATUS_CHANGE',
+            actor: { ...getAuditActor(req), id: `kyc-provider:${kycProvider.providerName}` },
+            targetEntity: `kyc_customer:${updatedKyc.id}`,
+            before: { status: KYCStatus.PENDING },
+            after: { status: nextDbStatus },
+          });
+
           const rejectionReasons =
             (providerRes as any).rejectionReasons ??
             (nextDbStatus === KYCStatus.REJECTED ? ['RISK_POLICY_VIOLATION'] : undefined);
@@ -318,6 +328,10 @@ export class Sep12Controller {
       if (!deleted) {
         return res.status(404).json({ error: 'Customer not found' });
       }
+      await adminAuditService.recordRequest(req, {
+        action: 'KYC_CUSTOMER_DELETE',
+        targetEntity: `user:${user.id}`,
+      });
       // Queue background job to purge KYC documents after retention period
       await queueKycDocumentPurge(user.id);
       res.status(200).send();
@@ -387,6 +401,14 @@ export class Sep12Controller {
             },
           },
         },
+      });
+
+      await adminAuditService.recordConfigChange({
+        action: 'KYC_STATUS_CHANGE',
+        actor: { ...getAuditActor(req), id: `kyc-provider:${kycProvider.providerName}` },
+        targetEntity: `kyc_customer:${targetCustomer.id}`,
+        before: { status: previousStatus },
+        after: { status: nextStatus },
       });
 
       const rejectionReasons =

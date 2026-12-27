@@ -5,6 +5,7 @@ import { metricsService } from '../services/metrics.service';
 import { emitTransactionStatusUpdate } from '../lib/socket';
 import { pingHeartbeat } from '../lib/heartbeat';
 import logger from '../utils/logger';
+import { adminAuditService, systemActor } from '../services/admin-audit.service';
 
 /** Transactions must have been pending for at least this long before reconciling. */
 const STALE_AFTER_MS = 5 * 60 * 1000;
@@ -87,6 +88,14 @@ export class TransactionReconcileScheduler {
           });
         }
 
+        await adminAuditService.recordConfigChange({
+          action: 'TRANSACTION_STATUS_UPDATE',
+          actor: systemActor('transaction-reconcile'),
+          targetEntity: `transaction:${tx.id}`,
+          before: { status: tx.status },
+          after: { status: record.successful ? 'completed' : 'error' },
+          metadata: { stellarTxId: tx.stellarTxId },
+        });
         reconciled++;
       } catch (error) {
         const statusCode = (error as { response?: { status?: number } })?.response?.status;

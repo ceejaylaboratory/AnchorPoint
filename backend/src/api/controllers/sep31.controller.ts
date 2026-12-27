@@ -4,6 +4,7 @@ import { createCallbackNotifier } from "../../services/sep31CallbackNotifier";
 import { SEP31_ASSET_FIELDS } from "../../config/sep31Fields";
 import logger from "../../utils/logger";
 import type { AuthRequest } from "../middleware/auth.middleware";
+import adminAuditService from '../../services/admin-audit.service';
 
 // Singleton service instance (callback notifier wired in)
 const sep31Service = new SEP31Service(createCallbackNotifier());
@@ -85,6 +86,12 @@ export const createTransaction = async (
       callbackUrl: callback,
       userPublicKey: req.user?.publicKey,
       quoteId: quote_id,
+    });
+
+    await adminAuditService.recordRequest(req, {
+      action: "PAYMENT_CREATE",
+      targetEntity: `transaction:${result.id}`,
+      after: { status: "pending_sender", assetCode: asset_code, amount, quoteId: quote_id },
     });
 
     return res.status(201).json({

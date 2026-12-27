@@ -81,7 +81,8 @@ export class AdminPasswordResetService {
     }
   }
 
-  async confirmPasswordReset(token: string, newPassword: string): Promise<void> {
+  /** Returns the id of the admin whose password was changed. */
+  async confirmPasswordReset(token: string, newPassword: string): Promise<string> {
     const tokenHash = hashResetToken(token);
 
     const existingToken = await prisma.adminPasswordResetToken.findUnique({
@@ -123,5 +124,7 @@ export class AdminPasswordResetService {
         where: { adminUserId: existingToken.adminUserId },
       });
     });
+
+    return existingToken.adminUserId;
   }
 }

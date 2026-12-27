@@ -8,6 +8,7 @@ import {
   type KycWebhookRecord,
   type WebhookDeliveryResult,
 } from './webhook.service';
+import { adminAuditService, AuditActor, systemActor } from './admin-audit.service';
 
 export interface UpdateCustomerKycStatusInput {
   customerId: string;
@@ -15,6 +16,8 @@ export interface UpdateCustomerKycStatusInput {
   rejectionReasons?: string[] | string;
   provider?: string;
   providerRef?: string;
+  /** Who made the decision, for the audit trail. */
+  actor?: AuditActor;
   webhookService?: WebhookService;
 }
 
@@ -74,6 +77,7 @@ export class Sep12Service {
     rejectionReasons,
     provider,
     providerRef,
+    actor = systemActor('sep12'),
     webhookService = this.webhookService,
   }: UpdateCustomerKycStatusInput): Promise<{
     customer: KycWebhookRecord;
@@ -121,6 +125,14 @@ export class Sep12Service {
           },
         },
       },
+    });
+
+    await adminAuditService.recordConfigChange({
+      action: 'KYC_STATUS_CHANGE',
+      actor,
+      targetEntity: `kyc_customer:${customerId}`,
+      before: { status: previousStatus },
+      after: { status: nextStatus },
     });
 
     const reasons =
