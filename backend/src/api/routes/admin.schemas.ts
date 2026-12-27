@@ -20,9 +20,13 @@ export const patchTransactionSchema = z.object({
     .min(1, 'status is required')
     .optional(),
   memo: z.string().max(28, 'memo must be 28 characters or fewer').optional(),
+  stellar_transaction_id: z.string().min(1).max(128).optional(),
+  external_transaction_id: z.string().min(1).max(128).optional(),
+  amount_out: z.string().regex(/^\d+(\.\d+)?$/, 'amount_out must be a decimal amount').optional(),
+  amount_fee: z.string().regex(/^\d+(\.\d+)?$/, 'amount_fee must be a decimal amount').optional(),
 }).refine(
   (data) => Object.keys(data).length > 0,
-  { message: 'At least one field (status or memo) must be provided' }
+  { message: 'At least one field must be provided' }
 );
 
 export const passwordResetRequestSchema = z.object({

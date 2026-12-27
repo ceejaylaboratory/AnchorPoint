@@ -1,4 +1,8 @@
-import { Sep24Service } from './sep24.service';
+import { Sep24Service, toSep24Timestamp } from './sep24.service';
+
+jest.mock('./sep24CallbackNotifier', () => ({
+  notifySep24StatusChange: jest.fn().mockResolvedValue({ delivered: true, skipped: false, attempts: 1 }),
+}));
 
 describe('Sep24Service', () => {
   describe('validateCallbackUrl', () => {
@@ -40,13 +44,13 @@ describe('Sep24Service', () => {
     });
   });
 
-  describe('toUnixTimestamp', () => {
+  describe('toSep24Timestamp', () => {
     it('returns Unix timestamp in seconds for a Date', () => {
-      expect(Sep24Service.toUnixTimestamp(new Date('2000-01-01T00:00:00Z'))).toBe(946684800);
+      expect(toSep24Timestamp(new Date('2000-01-01T00:00:00Z'))).toBe(946684800);
     });
 
     it('returns 0 for null', () => {
-      expect(Sep24Service.toUnixTimestamp(null)).toBe(0);
+      expect(toSep24Timestamp(null)).toBe(0);
     });
   });
 

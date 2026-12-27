@@ -7,6 +7,11 @@ import app from '../index';
 
 // Mock problematic services and middleware
 jest.mock('../api/middleware/auth.middleware', () => ({
+  ...jest.requireActual('../api/middleware/auth.middleware'),
+  requireRole: () => (req: any, _res: any, next: any) => {
+    req.admin = { id: 'e2e-admin', email: 'e2e-admin@example.com', role: 'SUPER_ADMIN' };
+    next();
+  },
   authMiddleware: (req: any, res: any, next: any) => {
     req.user = {
       publicKey: req.body?.account || req.query?.account || 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K'
@@ -17,6 +22,7 @@ jest.mock('../api/middleware/auth.middleware', () => ({
 }));
 
 jest.mock('../api/middleware/rate-limit.middleware', () => ({
+  createRateLimiter: () => (_req: any, _res: any, next: any) => next(),
   submissionLimiter: (req: any, res: any, next: any) => next(),
   apiLimiter: (req: any, res: any, next: any) => next(),
   authLimiter: (req: any, res: any, next: any) => next(),
@@ -146,7 +152,7 @@ e2eSuite('AnchorPoint E2E Tests - Cross-Border Payment Flow', () => {
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('id');
       expect(res.body).toHaveProperty('price');
-      expect(res.body.price).toBeGreaterThan(0);
+      expect(Number(res.body.price)).toBeGreaterThan(0);
       quoteId = res.body.id;
     });
   });

@@ -34,7 +34,7 @@ describe('Prisma Encryption Migration', () => {
 
     prisma.kycCustomer.update.mockResolvedValue({ id: 'cust-1' });
 
-    const result = await migratePlaintextToEncrypted(prisma.kycCustomer as any, 100);
+    const result = await migratePlaintextToEncrypted(prisma as any, 100);
 
     expect(result.migrated).toBe(1);
     expect(result.errors).toBe(0);
@@ -51,7 +51,7 @@ describe('Prisma Encryption Migration', () => {
 
     prisma.kycCustomer.update.mockResolvedValue({ id: 'cust-1' });
 
-    const result = await migratePlaintextToEncrypted(prisma.kycCustomer as any, 100);
+    const result = await migratePlaintextToEncrypted(prisma as any, 100);
 
     expect(result.migrated).toBe(1);
     expect(prisma.kycCustomer.update).toHaveBeenCalledWith({
@@ -71,7 +71,7 @@ describe('Prisma Encryption Migration', () => {
 
     prisma.kycCustomer.update.mockRejectedValue(new Error('DB error'));
 
-    const result = await migratePlaintextToEncrypted(prisma.kycCustomer as any, 100);
+    const result = await migratePlaintextToEncrypted(prisma as any, 100);
 
     expect(result.migrated).toBe(0);
     expect(result.errors).toBe(1);

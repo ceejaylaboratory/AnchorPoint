@@ -6,8 +6,8 @@ import { stellarService } from '../../services/stellar.service';
 jest.mock('../../lib/prisma', () => ({
   transaction: {
     findMany: jest.fn(),
-    aggregate: jest.fn(),
   },
+  $queryRaw: jest.fn(),
 }));
 
 jest.mock('../../services/stellar.service', () => ({
@@ -25,7 +25,6 @@ jest.mock('../../services/metrics.service', () => ({
 
 jest.mock('../../config/env', () => ({
   config: {
-    ALERT_RECIPIENTS: 'admin@example.com',
     STELLAR_ISSUING_ACCOUNT: 'GCISSUE123',
     STELLAR_DISTRIBUTION_ACCOUNT: 'GCDIST456',
   },
@@ -69,9 +68,9 @@ describe('ReconciliationWorker', () => {
       (stellarService.getHorizonServer as jest.Mock).mockReturnValue(mockServer);
 
       // Mock: off-chain balance
-      (prisma.transaction.aggregate as jest.Mock)
-        .mockResolvedValueOnce({ _sum: { amount: '1000000' } }) // USDC
-        .mockResolvedValueOnce({ _sum: { amount: '50000000' } }); // XLM
+      (prisma.$queryRaw as jest.Mock)
+        .mockResolvedValueOnce([{ total: '1000000' }]) // USDC
+        .mockResolvedValueOnce([{ total: '50000000' }]); // XLM
 
       const result = await worker.runReconciliation();
 
@@ -91,7 +90,7 @@ describe('ReconciliationWorker', () => {
         accounts: jest.fn().mockReturnValue({
           account: jest.fn().mockResolvedValue({
             balances: [
-              { asset_code: 'USDC', asset_issuer: 'GCISSUE123', balance: '1000500' }, // 500 more
+              { asset_code: 'USDC', asset_issuer: 'GCISSUE123', balance: '1010000.0000000' }, // 1% more
             ],
           }),
         }),
@@ -99,14 +98,13 @@ describe('ReconciliationWorker', () => {
       (stellarService.getHorizonServer as jest.Mock).mockReturnValue(mockServer);
 
       // Mock: off-chain balance lower
-      (prisma.transaction.aggregate as jest.Mock).mockResolvedValueOnce({
-        _sum: { amount: '1000000' },
-      });
+      (prisma.$queryRaw as jest.Mock).mockResolvedValueOnce([{ total: '1000000' }])
+        .mockResolvedValueOnce([{ total: '0' }]); // XLM is always included
 
       const result = await worker.runReconciliation();
 
       expect(result.summary.hasMismatches).toBe(true);
-      expect(result.discrepancies[0].discrepancy).toBe('500');
+      expect(result.discrepancies[0].discrepancy).toBe('100000000000');
       expect(metricsService.incrementReconciliationMismatch).toHaveBeenCalled();
     });
 
@@ -125,9 +123,7 @@ describe('ReconciliationWorker', () => {
       };
       (stellarService.getHorizonServer as jest.Mock).mockReturnValue(mockServer);
 
-      (prisma.transaction.aggregate as jest.Mock).mockResolvedValueOnce({
-        _sum: { amount: '100000000' },
-      });
+      (prisma.$queryRaw as jest.Mock).mockResolvedValueOnce([{ total: '100000000' }]);
 
       const result = await worker.runReconciliation();
 

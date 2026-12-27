@@ -39,13 +39,13 @@ and `main` (see [docs/security/CI_SECURITY_TRIAGE.md](docs/security/CI_SECURITY_
 for the complete gate matrix, ownership, and triage workflow):
 
 - **`npm audit --audit-level=high`** in `security-scan.yml` (root monorepo) and in
-  the `audit` jobs of `backend.yml` and `dashboard.yml` (scoped workspaces with locked
+  the `audit` jobs of `backend-audit.yml` and `dashboard.yml` (scoped workspaces with locked
   installs) fails the build when a dependency has a High or Critical advisory or when
   audit JSON output is incomplete/inconsistent.
-- **Trivy** scans the monorepo lockfiles (`security-scan.yml` `trivy-fs`) and built
-  container images for both `linux/amd64` and `linux/arm64` in `docker.yml` (before
-  pushing production tags on `main`/tags, and against locally built images on pull
-  requests) with `severity: HIGH,CRITICAL` and `limit-severities-for-sarif: true`,
+- **Trivy** scans the monorepo lockfiles (`security-scan.yml` `trivy-fs`), `backend/`
+  (`backend-audit.yml`), and built container images for both `linux/amd64` and `linux/arm64`
+  in `docker.yml` (before pushing production tags on `main`/tags, and against locally built
+  images on pull requests) with `severity: HIGH,CRITICAL` and `limit-severities-for-sarif: true`,
   failing on any HIGH or CRITICAL finding. Findings are archived as workflow artifacts
   and uploaded as SARIF to the repository's Code Scanning dashboard when permitted.
 

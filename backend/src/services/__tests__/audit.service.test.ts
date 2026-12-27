@@ -10,6 +10,7 @@ jest.mock('../../lib/prisma', () => ({
 }));
 
 jest.mock('../../utils/logger', () => ({
+  __esModule: true,
   default: {
     info: jest.fn(),
     warn: jest.fn(),
@@ -75,8 +76,8 @@ describe('AuditService', () => {
         action: AuditAction.FEE_SCHEDULE_UPDATE,
         resource: 'FeeSchedule',
         resourceId: 'fee-001',
-        beforeState: { feeType: 'flat', feeFixed: 1.0 },
-        afterState: { feeType: 'flat', feeFixed: 1.5 },
+        beforeState: { feeType: 'flat', feeFixed: 1.0, feePercent: 0 },
+        afterState: { feeType: 'flat', feeFixed: 1.5, feePercent: 0 },
         ipAddress: '10.0.0.1',
       };
 
@@ -92,8 +93,8 @@ describe('AuditService', () => {
         action: AuditAction.FEE_SCHEDULE_UPDATE,
         resource: 'FeeSchedule',
         resourceId: 'fee-001',
-        beforeState: { feeType: 'flat', feeFixed: 1.0 },
-        afterState: { feeType: 'flat', feeFixed: 1.5 },
+        beforeState: { feeType: 'flat', feeFixed: 1.0, feePercent: 0 },
+        afterState: { feeType: 'flat', feeFixed: 1.5, feePercent: 0 },
         ipAddress: '10.0.0.1',
         userAgent: null,
         timestamp: new Date(),
@@ -152,7 +153,7 @@ describe('AuditService', () => {
         resource: 'FeeSchedule',
         resourceId: 'fee-999',
         beforeState: null,
-        afterState: { assetCode: 'USDC', feeType: 'percentage', feePercent: 0.5 },
+        afterState: { feeType: 'percentage', feeFixed: 0, feePercent: 0.5 },
         ipAddress: null,
         userAgent: null,
         timestamp: new Date(),
@@ -166,7 +167,7 @@ describe('AuditService', () => {
         'fee-999',
         'USDC',
         undefined,
-        { assetCode: 'USDC', feeType: 'percentage', feePercent: 0.5 }
+        { feeType: 'percentage', feeFixed: 0, feePercent: 0.5 }
       );
 
       expect(result.action).toBe(AuditAction.FEE_SCHEDULE_CREATE);
@@ -184,8 +185,8 @@ describe('AuditService', () => {
         'admin@test.com',
         'fee-999',
         'USDC',
-        { feeType: 'flat', feeFixed: 1.0 },
-        { feeType: 'flat', feeFixed: 1.5 }
+        { feeType: 'flat', feeFixed: 1.0, feePercent: 0 },
+        { feeType: 'flat', feeFixed: 1.5, feePercent: 0 }
       );
 
       expect(result.action).toBe(AuditAction.FEE_SCHEDULE_UPDATE);

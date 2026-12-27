@@ -30,6 +30,12 @@ describe('TransactionReconcileScheduler', () => {
   beforeEach(() => {
     metricsService.reset();
     jest.clearAllMocks();
+    (prisma.transaction.update as jest.Mock).mockImplementation(async ({ where, data }) => ({
+      id: where.id,
+      stellarTxId: 'hash-1',
+      updatedAt: new Date(),
+      ...data,
+    }));
     (stellarService.getHorizonServer as jest.Mock).mockReturnValue({
       transactions: () => ({ transaction: () => ({ call }) }),
     });

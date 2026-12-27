@@ -26,6 +26,7 @@ export function assertSafeStorageKey(key: string): void {
   if (key.startsWith('/') || key.includes('\\')) {
     throw new StorageProviderError('Storage key must not be an absolute path or contain backslashes');
   }
+  // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
   if (/[\u0000-\u001f\u007f]/.test(key)) {
     throw new StorageProviderError('Storage key must not contain control characters');
   }

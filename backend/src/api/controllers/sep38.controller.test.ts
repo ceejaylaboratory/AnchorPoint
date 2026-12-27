@@ -44,37 +44,37 @@ describe('SEP-38 Controller', () => {
 
   describe('getPriceQuote', () => {
     it('should calculate correct price quote for USDC to XLM', async () => {
-      const quote = await sep38Controller.getPriceQuote('USDC', 100, 'XLM');
+      const quote = await sep38Controller.getPriceQuote('USDC', '100', 'XLM');
 
       expect(quote.source_asset).toBe('USDC');
-      expect(quote.source_amount).toBe(100);
+      expect(quote.source_amount).toBe('100');
       expect(quote.destination_asset).toBe('XLM');
-      expect(quote.destination_amount).toBeCloseTo(833.33, 1);
-      expect(quote.price).toBeCloseTo(8.33, 1);
+      expect(Number(quote.destination_amount)).toBeCloseTo(833.33, 1);
+      expect(Number(quote.price)).toBeCloseTo(8.33, 1);
     });
 
     it('should calculate correct price quote for XLM to USDC', async () => {
-      const quote = await sep38Controller.getPriceQuote('XLM', 1000, 'USDC');
+      const quote = await sep38Controller.getPriceQuote('XLM', '1000', 'USDC');
 
       expect(quote.source_asset).toBe('XLM');
-      expect(quote.source_amount).toBe(1000);
+      expect(quote.source_amount).toBe('1000');
       expect(quote.destination_asset).toBe('USDC');
-      expect(quote.destination_amount).toBeCloseTo(120, 1);
-      expect(quote.price).toBeLessThan(1);
+      expect(Number(quote.destination_amount)).toBeCloseTo(120, 1);
+      expect(Number(quote.price)).toBeLessThan(1);
     });
 
     it('should handle same-asset quotes', async () => {
-      const quote = await sep38Controller.getPriceQuote('USDC', 100, 'USDC');
+      const quote = await sep38Controller.getPriceQuote('USDC', '100', 'USDC');
 
       expect(quote.source_asset).toBe('USDC');
       expect(quote.destination_asset).toBe('USDC');
-      expect(quote.destination_amount).toBe(100);
-      expect(quote.price).toBe(1);
+      expect(quote.destination_amount).toBe('100');
+      expect(quote.price).toBe('1.0000000');
     });
 
     it('should include expiration_time in quote', async () => {
       const beforeQuote = Math.floor(Date.now() / 1000);
-      const quote = await sep38Controller.getPriceQuote('USDC', 100, 'XLM');
+      const quote = await sep38Controller.getPriceQuote('USDC', '100', 'XLM');
       const afterQuote = Math.floor(Date.now() / 1000);
 
       expect(quote.expiration_time).toBeDefined();
@@ -83,50 +83,50 @@ describe('SEP-38 Controller', () => {
     });
 
     it('should include context when provided', async () => {
-      const quote = await sep38Controller.getPriceQuote('USDC', 100, 'XLM', 'SEP-24');
+      const quote = await sep38Controller.getPriceQuote('USDC', '100', 'XLM', 'SEP-24');
 
       expect(quote.context).toBe('SEP-24');
     });
 
     it('should omit context from quote when not provided', async () => {
-      const quote = await sep38Controller.getPriceQuote('USDC', 100, 'XLM');
+      const quote = await sep38Controller.getPriceQuote('USDC', '100', 'XLM');
 
       expect(quote.context).toBeUndefined();
     });
 
     it('should handle decimal source amounts correctly', async () => {
-      const quote = await sep38Controller.getPriceQuote('USDC', 50.5, 'XLM');
+      const quote = await sep38Controller.getPriceQuote('USDC', '50.5', 'XLM');
 
-      expect(quote.source_amount).toBe(50.5);
-      expect(quote.destination_amount).toBeCloseTo(420.83, 1);
+      expect(quote.source_amount).toBe('50.5');
+      expect(Number(quote.destination_amount)).toBeCloseTo(420.83, 1);
     });
 
     it('should throw error for unsupported source asset', async () => {
-      await expect(sep38Controller.getPriceQuote('INVALID', 100, 'USDC')).rejects.toThrow(
+      await expect(sep38Controller.getPriceQuote('INVALID', '100', 'USDC')).rejects.toThrow(
         'Unsupported source asset'
       );
     });
 
     it('should throw error for unsupported destination asset', async () => {
-      await expect(sep38Controller.getPriceQuote('USDC', 100, 'INVALID')).rejects.toThrow(
+      await expect(sep38Controller.getPriceQuote('USDC', '100', 'INVALID')).rejects.toThrow(
         'Unsupported destination asset'
       );
     });
 
     it('should be case-insensitive for asset codes', async () => {
-      const quote1 = await sep38Controller.getPriceQuote('usdc', 100, 'xlm');
-      const quote2 = await sep38Controller.getPriceQuote('USDC', 100, 'XLM');
+      const quote1 = await sep38Controller.getPriceQuote('usdc', '100', 'xlm');
+      const quote2 = await sep38Controller.getPriceQuote('USDC', '100', 'XLM');
 
       expect(quote1.destination_amount).toBe(quote2.destination_amount);
       expect(quote1.price).toBe(quote2.price);
     });
 
     it('should handle BTC to ETH conversion', async () => {
-      const quote = await sep38Controller.getPriceQuote('BTC', 1, 'ETH');
+      const quote = await sep38Controller.getPriceQuote('BTC', '1', 'ETH');
 
       expect(quote.source_asset).toBe('BTC');
       expect(quote.destination_asset).toBe('ETH');
-      expect(quote.destination_amount).toBeCloseTo(18, 0); // 45000 / 2500 = 18
+      expect(Number(quote.destination_amount)).toBeCloseTo(18, 0); // 45000 / 2500 = 18
     });
   });
 
@@ -234,16 +234,16 @@ describe('SEP-38 Controller', () => {
   describe('updateMockPrice', () => {
     it('should update price for existing asset', async () => {
       sep38Controller.updateMockPrice('XLM', 0.25);
-      const quote = await sep38Controller.getPriceQuote('XLM', 100, 'USDC');
+      const quote = await sep38Controller.getPriceQuote('XLM', '100', 'USDC');
 
-      expect(quote.destination_amount).toBeCloseTo(12, 1);
+      expect(Number(quote.destination_amount)).toBeCloseTo(12, 1);
     });
 
     it('should be case-insensitive when updating prices', async () => {
       sep38Controller.updateMockPrice('xlm', 0.50);
-      const quote = await sep38Controller.getPriceQuote('XLM', 100, 'USDC');
+      const quote = await sep38Controller.getPriceQuote('XLM', '100', 'USDC');
 
-      expect(quote.destination_amount).toBeCloseTo(12, 1);
+      expect(Number(quote.destination_amount)).toBeCloseTo(12, 1);
     });
 
     it('should allow adding price for new asset', async () => {
@@ -256,18 +256,18 @@ describe('SEP-38 Controller', () => {
       };
 
       sep38Controller.addSupportedAsset(newAsset);
-      const quote = await sep38Controller.getPriceQuote('USDC', 100, 'NEWCOIN');
+      const quote = await sep38Controller.getPriceQuote('USDC', '100', 'NEWCOIN');
 
-      expect(quote.destination_amount).toBeCloseTo(1, 0);
+      expect(Number(quote.destination_amount)).toBeCloseTo(1, 0);
     });
 
     it('should affect future price calculations', async () => {
-      const originalQuote = await sep38Controller.getPriceQuote('USDC', 100, 'BTC');
+      const originalQuote = await sep38Controller.getPriceQuote('USDC', '100', 'BTC');
       
       sep38Controller.updateMockPrice('BTC', 90000.0);
-      const newQuote = await sep38Controller.getPriceQuote('USDC', 100, 'BTC');
+      const newQuote = await sep38Controller.getPriceQuote('USDC', '100', 'BTC');
 
-      expect(newQuote.destination_amount).toBeCloseTo(originalQuote.destination_amount, 7);
+      expect(Number(newQuote.destination_amount)).toBeCloseTo(Number(originalQuote.destination_amount), 7);
     });
   });
 });

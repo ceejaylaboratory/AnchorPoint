@@ -1,12 +1,13 @@
 import request from 'supertest';
+import { Keypair } from '@stellar/stellar-sdk';
 import app from '../index';
 import multisigService from '../services/multisig.service';
-import { generateAuthToken } from '../utils/jwt';
+import { signToken as generateAuthToken } from '../services/auth.service';
 
 describe('Admin Multi-Signature Proposal Workflow', () => {
-  const admin1 = 'GBADMIN11111111111111111111111111111111111111111111111111';
-  const admin2 = 'GBADMIN22222222222222222222222222222222222222222222222222';
-  const admin3 = 'GBADMIN33333333333333333333333333333333333333333333333333';
+  const admin1 = Keypair.random().publicKey();
+  const admin2 = Keypair.random().publicKey();
+  const admin3 = Keypair.random().publicKey();
 
   const tokenAdmin1 = generateAuthToken(admin1);
   const tokenAdmin2 = generateAuthToken(admin2);

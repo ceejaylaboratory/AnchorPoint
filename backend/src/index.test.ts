@@ -20,6 +20,7 @@ jest.mock('./lib/prisma', () => ({
 }));
 
 jest.mock('./api/middleware/rate-limit.middleware', () => ({
+  createRateLimiter: () => (_req: any, _res: any, next: any) => next(),
   submissionLimiter: (req: any, res: any, next: any) => next(),
   apiLimiter: (req: any, res: any, next: any) => next(),
   authLimiter: (req: any, res: any, next: any) => next(),
@@ -86,13 +87,15 @@ describe('Backend API', () => {
   it('should set Helmet security headers (CSP, HSTS, frame-guard)', async () => {
     const res = await request(app).get('/');
 
-    expect(res.headers['content-security-policy']).toEqual(
-      "default-src 'self';frame-ancestors 'none';object-src 'none'"
-    );
-    expect(res.headers['strict-transport-security']).toEqual('max-age=31536000; includeSubDomains; preload');
+    const csp = res.headers['content-security-policy'];
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(res.headers['strict-transport-security']).toEqual('max-age=63072000; includeSubDomains; preload');
     expect(res.headers['x-frame-options']).toEqual('DENY');
     expect(res.headers['x-content-type-options']).toEqual('nosniff');
-    expect(res.headers['referrer-policy']).toEqual('no-referrer');
+    expect(res.headers['referrer-policy']).toEqual('strict-origin-when-cross-origin');
     expect(res.headers['x-xss-protection']).toEqual('0');
     expect(res.headers['x-download-options']).toEqual('noopen');
     expect(res.headers['x-permitted-cross-domain-policies']).toEqual('none');

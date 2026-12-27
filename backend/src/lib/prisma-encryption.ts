@@ -74,7 +74,7 @@ export function validateKeyConfig(kmsService: ReturnType<typeof getKeyManagement
   }
 
   if (config.keyVersion !== undefined) {
-    if (typeof config.keyVersion !== 'string' || !/^[A-Za-z0-9_.\-]{1,64}$/.test(config.keyVersion)) {
+    if (typeof config.keyVersion !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(config.keyVersion)) {
       throw new Error('Invalid KMS key version configuration');
     }
   }
@@ -188,9 +188,11 @@ async function encryptData(plaintext: string, kmsService: ReturnType<typeof getK
     encryptedDataKey = fallbackEncryptKey(dataKey);
   }
 
+  const wrappedKey = Buffer.from(encryptedDataKey, 'base64');
   const { keyId, keyVersion } = resolveKeyMetadata(kmsService);
+  // The wrapped key's length depends on the KMS, so decryption needs it recorded.
   const header = Buffer.from(
-    JSON.stringify({ v: ENVELOPE_VERSION, keyId, keyVersion }),
+    JSON.stringify({ v: ENVELOPE_VERSION, keyId, keyVersion, dataKeyLength: wrappedKey.length }),
     'utf8'
   );
   const headerLength = Buffer.alloc(2);
@@ -199,7 +201,7 @@ async function encryptData(plaintext: string, kmsService: ReturnType<typeof getK
   const payload = Buffer.concat([
     headerLength,
     header,
-    Buffer.from(encryptedDataKey, 'base64'),
+    wrappedKey,
     iv,
     authTag,
     encrypted,
@@ -228,6 +230,7 @@ async function decryptData(
     let offset = 0;
     let keyVersion = '1';
     let keyId: string | undefined;
+    let dataKeyLength: number | undefined;
     if (payload.length > 2) {
       const headerLen = payload.readUInt16BE(0);
       if (headerLen > 0 && headerLen < payload.length - 2) {
@@ -236,10 +239,12 @@ async function decryptData(
             v?: string;
             keyId?: string;
             keyVersion?: string;
+            dataKeyLength?: number;
           };
           if (header.v === ENVELOPE_VERSION) {
             keyId = header.keyId;
             keyVersion = header.keyVersion ?? '1';
+            dataKeyLength = header.dataKeyLength;
             offset = 2 + headerLen;
           }
         } catch {
@@ -249,7 +254,10 @@ async function decryptData(
     }
 
     const body = payload.subarray(offset);
-    const encryptedDataKey = body.subarray(0, body.length - IV_LENGTH - AUTH_TAG_LENGTH);
+    const encryptedDataKey = body.subarray(
+      0,
+      dataKeyLength ?? body.length - IV_LENGTH - AUTH_TAG_LENGTH
+    );
     const iv = body.subarray(encryptedDataKey.length, encryptedDataKey.length + IV_LENGTH);
     const authTag = body.subarray(
       encryptedDataKey.length + IV_LENGTH,
@@ -482,7 +490,7 @@ export async function migratePlaintextToEncrypted(
     validateKeyConfig(kmsService);
     let cursor: string | undefined;
 
-    while (true) {
+    for (;;) {
       const customers = await prisma.kycCustomer.findMany({
         take: batchSize,
         skip: cursor ? 1 : 0,
@@ -547,7 +555,7 @@ export async function rotateEncryptedRows(
     const { keyVersion: activeVersion } = resolveKeyMetadata(kmsService);
     let cursor: string | undefined;
 
-    while (true) {
+    for (;;) {
       const customers = await prisma.kycCustomer.findMany({
         take: batchSize,
         skip: cursor ? 1 : 0,

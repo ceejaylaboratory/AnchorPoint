@@ -24,6 +24,7 @@ jest.mock('./metrics.service', () => ({
       registerMetric: jest.fn(),
     }),
     incrementError: jest.fn(),
+    setRpcNodeHealth: jest.fn(),
   },
 }));
 

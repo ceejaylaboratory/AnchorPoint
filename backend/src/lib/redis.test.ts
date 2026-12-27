@@ -70,13 +70,13 @@ describe('Redis client error handling', () => {
     const { redis } = loadRedisModule();
     const error = new Error('ECONNREFUSED');
 
-    expect(() => (redis as MockRedisClient).emit('error', error)).not.toThrow();
+    expect(() => (redis as unknown as MockRedisClient).emit('error', error)).not.toThrow();
     expect(mockLogger.error).toHaveBeenCalledWith('Redis connection error:', error);
   });
 
   it('logs Redis connection errors without throwing for duplicated clients', () => {
     const { redis } = loadRedisModule();
-    const duplicate = (redis as MockRedisClient).duplicate() as MockRedisClient;
+    const duplicate = (redis as unknown as MockRedisClient).duplicate() as MockRedisClient;
     const error = new Error('READONLY');
 
     expect(() => duplicate.emit('error', error)).not.toThrow();

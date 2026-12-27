@@ -90,6 +90,7 @@ jest.mock('../lib/redis', () => {
 });
 
 jest.mock('../api/middleware/rate-limit.middleware', () => ({
+  createRateLimiter: () => (_req: any, _res: any, next: any) => next(),
   submissionLimiter: (_req: any, _res: any, next: any) => next(),
 }));
 
@@ -101,9 +102,11 @@ jest.mock('../services/notification.service', () => ({
 
 jest.mock('../services/metrics.service', () => ({
   metricsService: {
+    getRegistry: () => jest.requireActual('prom-client').register,
     incrementWebSocketConnections: jest.fn(),
     decrementWebSocketConnections: jest.fn(),
     incrementTransactionReconciliation: jest.fn(),
+    setRpcNodeHealth: jest.fn(),
   },
 }));
 
@@ -349,6 +352,8 @@ describe('WebSocket Transaction Updates Integration Test', () => {
       mockClientUser2.join(user2Id);
 
       const mockIo = {
+        // Broadcasts are skipped for rooms without clients.
+        sockets: { adapter: { rooms: { get: () => new Set(['sock_1']) } } },
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };
@@ -374,6 +379,8 @@ describe('WebSocket Transaction Updates Integration Test', () => {
 
     it('formats null stellar_transaction_id when missing', () => {
       const mockIo = {
+        // Broadcasts are skipped for rooms without clients.
+        sockets: { adapter: { rooms: { get: () => new Set(['sock_1']) } } },
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };
@@ -397,6 +404,8 @@ describe('WebSocket Transaction Updates Integration Test', () => {
   describe('Controller and Service Update Paths Event Emission', () => {
     it('emits event from PATCH /api/transactions/:id/status controller', async () => {
       const mockIo = {
+        // Broadcasts are skipped for rooms without clients.
+        sockets: { adapter: { rooms: { get: () => new Set(['sock_1']) } } },
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };
@@ -436,6 +445,8 @@ describe('WebSocket Transaction Updates Integration Test', () => {
 
     it('emits event from sep31Service.updateStatus service update path', async () => {
       const mockIo = {
+        // Broadcasts are skipped for rooms without clients.
+        sockets: { adapter: { rooms: { get: () => new Set(['sock_1']) } } },
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };
@@ -473,6 +484,8 @@ describe('WebSocket Transaction Updates Integration Test', () => {
 
     it('emits event from updateTransactionStatusAndNotify path', async () => {
       const mockIo = {
+        // Broadcasts are skipped for rooms without clients.
+        sockets: { adapter: { rooms: { get: () => new Set(['sock_1']) } } },
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };
@@ -515,6 +528,8 @@ describe('WebSocket Transaction Updates Integration Test', () => {
 
     it('emits event from TransactionReconcileScheduler.reconcile path', async () => {
       const mockIo = {
+        // Broadcasts are skipped for rooms without clients.
+        sockets: { adapter: { rooms: { get: () => new Set(['sock_1']) } } },
         to: jest.fn().mockReturnThis(),
         emit: jest.fn(),
       };

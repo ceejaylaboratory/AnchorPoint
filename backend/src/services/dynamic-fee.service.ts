@@ -1,8 +1,6 @@
 import { redis } from '../lib/redis';
 import { stellarService } from './stellar.service';
-import { config } from '../config/env';
 import logger from '../utils/logger';
-import { Server } from '@stellar/stellar-sdk/lib/server';
 
 /**
  * Fee calculation configuration
@@ -117,18 +115,22 @@ export class DynamicFeeService {
     try {
       // Fetch fresh fee stats from Horizon
       const server = stellarService.getHorizonServer();
-      const response = await server.feeStats().call();
+      const response = await server.feeStats();
       
       const feeStats: FeeStats = {
-        lastLedger: response.last_ledger,
-        lastLedgerBaseFeeInStroops: response.last_ledger_base_fee_in_stroops,
-        feeChargedMax: response.fee_charged_max,
-        feeChargedMin: response.fee_charged_min,
-        feeChargedMode: response.fee_charged_mode,
-        maxFeeMax: response.max_fee_max,
-        maxFeeMin: response.max_fee_min,
-        maxFeeMode: response.max_fee_mode,
-        operationFeeStats: response.operation_fee_stats ?? [],
+        // Horizon reports every number as a string.
+        lastLedger: Number(response.last_ledger),
+        lastLedgerBaseFeeInStroops: Number(response.last_ledger_base_fee),
+        feeChargedMax: Number(response.fee_charged.max),
+        feeChargedMin: Number(response.fee_charged.min),
+        feeChargedMode: Number(response.fee_charged.mode),
+        maxFeeMax: Number(response.max_fee.max),
+        maxFeeMin: Number(response.max_fee.min),
+        maxFeeMode: Number(response.max_fee.mode),
+        operationFeeStats: (['p50', 'p90', 'p99'] as const).map((percentile) => {
+          const fee = Number(response.fee_charged[percentile]);
+          return { percentile, max: fee, min: fee, mode: fee };
+        }),
       };
 
       // Cache the result
@@ -252,7 +254,7 @@ export class DynamicFeeService {
         timestamp: Date.now(),
       });
       
-      await redis.setEx(
+      await redis.setex(
         DynamicFeeService.CACHE_KEY,
         this.config.cacheTtlSeconds,
         cacheData

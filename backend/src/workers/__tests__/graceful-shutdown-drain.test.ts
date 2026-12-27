@@ -77,7 +77,7 @@ describe('Graceful drain period on SIGTERM (#1604)', () => {
     });
 
     const shutdown = handler('SIGTERM');
-    jest.runAllTimers();
+    await jest.runAllTimersAsync();
     await shutdown;
 
     expect(jobDone).toBe(true);
@@ -101,8 +101,8 @@ describe('Graceful drain period on SIGTERM (#1604)', () => {
         eventListeners[event] = cb;
       }),
       pause: jest.fn().mockResolvedValue(undefined),
-      // close() never resolves — simulates a stuck job.
-      close: jest.fn().mockReturnValue(new Promise(() => {})),
+      // close() hangs on the stuck job; only close(force) returns.
+      close: jest.fn().mockImplementation((force?: boolean) => (force ? Promise.resolve() : new Promise(() => {}))),
     });
 
     const exitSpy = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
@@ -121,7 +121,7 @@ describe('Graceful drain period on SIGTERM (#1604)', () => {
     const shutdownPromise = handler('SIGTERM');
 
     // Advance past the 10-second drain window.
-    jest.advanceTimersByTime(10000);
+    await jest.advanceTimersByTimeAsync(10000);
 
     // Let the timer callback flush (it's async).
     await Promise.resolve();
@@ -130,6 +130,7 @@ describe('Graceful drain period on SIGTERM (#1604)', () => {
     expect(logger.error).toHaveBeenCalledWith(
       expect.stringContaining('Graceful shutdown timed out after 10000ms for StuckWorker'),
     );
+    expect(mockJob.moveToDelayed).toHaveBeenCalledWith(expect.any(Number), 'token-42');
     expect(exitSpy).toHaveBeenCalledWith(1);
 
     exitSpy.mockRestore();

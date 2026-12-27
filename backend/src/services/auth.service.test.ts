@@ -4,7 +4,8 @@ import { RedisService } from './redis.service';
 jest.mock('jsonwebtoken', () => ({
   sign: jest.fn(),
   verify: jest.fn(),
-  decode: jest.fn()
+  decode: jest.fn(),
+  TokenExpiredError: class TokenExpiredError extends Error {},
 }));
 
 jest.mock('node:crypto', () => {

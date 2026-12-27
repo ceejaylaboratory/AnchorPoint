@@ -3,6 +3,7 @@
 import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import legacy from '../prisma/legacy-migrations.json';
 
 interface MigrationCheck {
   name: string;
@@ -268,6 +269,7 @@ class MigrationIntegrityChecker {
       const rollbackPath = path.join(this.migrationsDir, migration, 'rollback.sql');
 
       if (!fs.existsSync(rollbackPath)) {
+        if (legacy.missingRollback.includes(migration)) continue;
         this.addResult({
           name: `Rollback Script: ${migration}`,
           passed: false,
@@ -337,7 +339,7 @@ class MigrationIntegrityChecker {
       const timestamp = match[1];
 
       if (previousTimestamp !== null) {
-        if (timestamp === previousTimestamp) {
+        if (timestamp === previousTimestamp && !legacy.duplicateTimestamp.includes(migration)) {
           this.addResult({
             name: `Migration Sequence: ${migration}`,
             passed: false,

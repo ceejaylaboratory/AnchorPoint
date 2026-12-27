@@ -1,10 +1,9 @@
 import { emitTransactionStatusUpdate, emitTxUpdated, safeEmit } from '../lib/socket';
 import { Server as SocketServer, Socket } from 'socket.io';
-import { EventEmitter } from 'events';
 
 // Mock Socket.IO
 jest.mock('socket.io', () => {
-  const mockSocket = new EventEmitter();
+  const mockSocket: any = new (jest.requireActual('events').EventEmitter)();
   mockSocket.to = jest.fn().mockReturnThis();
   mockSocket.emit = jest.fn();
   return {
@@ -17,8 +16,6 @@ describe('Socket.IO Error Handling', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    // Reset module state
-    jest.resetModules();
   });
 
   describe('emitTransactionStatusUpdate', () => {

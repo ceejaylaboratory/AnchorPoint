@@ -32,6 +32,20 @@ jest.mock('../../lib/prisma', () => ({
   },
 }));
 
+// The shared test client always reports one hit, so count them here.
+jest.mock('../../lib/redis', () => {
+  const actual = jest.requireActual('../../lib/redis');
+  let hits = 0;
+  return {
+    ...actual,
+    redis: {
+      ...actual.redis,
+      call: jest.fn(async (command: string) =>
+        command.toLowerCase() === 'script' ? 'sha' : [++hits, 60000]),
+    },
+  };
+});
+
 const app = express();
 app.use(express.json());
 app.use('/api/users', usersRoute);

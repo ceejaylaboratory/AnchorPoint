@@ -94,15 +94,15 @@ describe('Multi-Key Authentication', () => {
   describe('Token Handling', () => {
     const mockPublicKey = 'GTEST123...';
     
-    it('should sign and verify single-key token', () => {
+    it('should sign and verify single-key token', async () => {
       const token = signToken(mockPublicKey);
-      const decoded = verifyToken(token);
+      const decoded = await verifyToken(token);
       
       expect(decoded.sub).toBe(mockPublicKey);
       expect('signers' in decoded).toBe(false);
     });
 
-    it('should sign and verify multi-key token', () => {
+    it('should sign and verify multi-key token', async () => {
       const multiKeyData: MultiKeyVerifiedToken = {
         sub: mockPublicKey,
         signers: ['GABC123...', 'GDEF456...'],
@@ -111,7 +111,7 @@ describe('Multi-Key Authentication', () => {
       };
       
       const token = signToken(mockPublicKey, multiKeyData);
-      const decoded = verifyToken(token);
+      const decoded = await verifyToken(token);
       
       expect(decoded.sub).toBe(mockPublicKey);
       expect('signers' in decoded).toBe(true);
@@ -122,13 +122,13 @@ describe('Multi-Key Authentication', () => {
       expect(multiKeyDecoded.authLevel).toBe('medium');
     });
 
-    it('should handle token verification errors', () => {
-      expect(() => verifyToken('invalid-token')).toThrow();
+    it('should handle token verification errors', async () => {
+      await expect(verifyToken('invalid-token')).rejects.toThrow();
     });
   });
 
   describe('Integration Tests', () => {
-    it('should handle complete multi-key authentication flow', () => {
+    it('should handle complete multi-key authentication flow', async () => {
       // 1. Generate challenge
       const challenge = generateMultiKeyChallenge(mockSigners, 'medium');
       expect(challenge.threshold).toBe('medium');
@@ -153,7 +153,7 @@ describe('Multi-Key Authentication', () => {
       const token = signToken('GDEF456...', multiKeyData);
       
       // 5. Verify token
-      const decoded = verifyToken(token);
+      const decoded = await verifyToken(token);
       expect(decoded.sub).toBe('GDEF456...');
       
       const multiKeyDecoded = decoded as MultiKeyVerifiedToken;
@@ -179,7 +179,7 @@ describe('Authentication Middleware', () => {
   // Note: These tests would need to be adapted to work with the actual middleware
   // since Express types aren't fully available in this test environment
   
-  it('should handle multi-key authentication in middleware', () => {
+  it('should handle multi-key authentication in middleware', async () => {
     // This is a conceptual test - actual implementation would require
     // proper Express mocking setup
     const multiKeyData: MultiKeyVerifiedToken = {
@@ -190,7 +190,7 @@ describe('Authentication Middleware', () => {
     };
     
     const token = signToken('GTEST123...', multiKeyData);
-    const decoded = verifyToken(token);
+    const decoded = await verifyToken(token);
     
     expect('signers' in decoded).toBe(true);
     const multiKeyDecoded = decoded as MultiKeyVerifiedToken;
