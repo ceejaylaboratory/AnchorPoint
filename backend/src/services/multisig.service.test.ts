@@ -2,8 +2,14 @@ import multisigService from './multisig.service';
 import prisma from '../lib/prisma';
 import * as StellarSdk from '@stellar/stellar-sdk';
 import { MultisigStatus } from '@prisma/client';
+import {
+  AccountLockError,
+  SubmissionOutcomeUnknownError,
+  stellarSubmissionService,
+} from './stellar-submission.service';
 
 // Mock dependencies
+jest.mock('../lib/redis', () => ({ redis: {}, redlock: undefined }));
 jest.mock('../lib/prisma', () => ({
   __esModule: true,
   default: {
@@ -33,6 +39,33 @@ describe('MultisigService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  describe('submitTransaction', () => {
+    const ready = { id: 'tx-1', status: MultisigStatus.READY, requiredSigners: [], signatures: [] };
+
+    beforeEach(() => {
+      (prisma.multisigTransaction.findUnique as jest.Mock).mockResolvedValue(ready);
+      (prisma.multisigTransaction.update as jest.Mock).mockResolvedValue(ready);
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it.each([
+      ['the account is busy', new AccountLockError('timeout', mockPublicKey1)],
+      ['the outcome is unknown', new SubmissionOutcomeUnknownError('hash', new Error('504'))],
+    ])('leaves the transaction READY for resubmission when %s', async (_label, error) => {
+      jest.spyOn(stellarSubmissionService, 'submitSigned').mockRejectedValue(error);
+      await expect(multisigService.submitTransaction('tx-1')).rejects.toBe(error);
+      expect(prisma.multisigTransaction.update).not.toHaveBeenCalled();
+    });
+
+    it('marks the transaction FAILED on a definitive rejection', async () => {
+      jest.spyOn(stellarSubmissionService, 'submitSigned').mockRejectedValue(new Error('rejected'));
+      await expect(multisigService.submitTransaction('tx-1')).rejects.toThrow('rejected');
+      expect(prisma.multisigTransaction.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ status: MultisigStatus.FAILED }) })
+      );
+    });
   });
 
   describe('createTransaction', () => {

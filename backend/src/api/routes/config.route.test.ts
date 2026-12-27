@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { ZodError } from 'zod';
 import express from 'express';
 import configRouter from './config.route';
 import { configService } from '../../services/config.service';
@@ -65,8 +66,9 @@ describe('Config API Routes', () => {
     });
 
     it('should handle validation errors', async () => {
-      const error = new Error(JSON.stringify([{ message: 'Required' }]));
-      error.name = 'ZodError';
+      const error = new ZodError([
+        { code: 'custom', path: ['WEBHOOK_TIMEOUT_MS'], message: 'Required', input: undefined },
+      ]);
       (configService.updateConfig as jest.Mock).mockRejectedValue(error);
 
       const response = await request(app)

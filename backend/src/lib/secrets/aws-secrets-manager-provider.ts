@@ -47,7 +47,8 @@ export class AwsSecretsManagerProvider implements SecretProvider {
     let SecretsManagerClient: any;
     let GetSecretValueCommand: any;
     try {
-      const sdk = await import('@aws-sdk/client-secrets-manager');
+      const sdkPackage: string = '@aws-sdk/client-secrets-manager';
+      const sdk = await import(sdkPackage);
       SecretsManagerClient = sdk.SecretsManagerClient;
       GetSecretValueCommand = sdk.GetSecretValueCommand;
     } catch {

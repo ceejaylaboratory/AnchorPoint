@@ -15,13 +15,18 @@ import {
   Networks,
   Operation,
   Asset,
-  Account,
   Horizon,
 } from '@stellar/stellar-sdk';
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../utils/logger';
 import { isValidStellarPublicKey } from '../utils/stellar-address';
-import { SequenceNumberManager } from './sequence-number.service';
+import {
+  AccountLockError,
+  StellarSubmissionService,
+  SubmissionOutcomeUnknownError,
+  isSequenceConflict,
+  toSubmissionServer,
+} from './stellar-submission.service';
 import { getKeyManagementService } from '../lib/key-management.service';
 import { KeyManagementError } from '../lib/key-management.types';
 import { redlock } from '../lib/redis';
@@ -54,7 +59,7 @@ const DEFAULT_CONFIG: Partial<BatchPaymentConfig> = {
 export class BatchPaymentService {
   private config: BatchPaymentConfig;
   private server: Horizon.Server;
-  private sequenceManager: SequenceNumberManager;
+  private submissionService: StellarSubmissionService;
   private lockClient: typeof redlock;
 
   constructor(config?: Partial<BatchPaymentConfig>, lockClient?: typeof redlock) {
@@ -64,11 +69,14 @@ export class BatchPaymentService {
     } as BatchPaymentConfig;
 
     this.server = new Horizon.Server(this.config.horizonUrl);
-    this.sequenceManager = new SequenceNumberManager(
-      this.config.redisKeyPrefix,
-      this.config.lockTimeoutSeconds
-    );
     this.lockClient = lockClient ?? redlock;
+    this.submissionService = new StellarSubmissionService(
+      {
+        maxSequenceAttempts: this.config.maxRetries,
+        backoffBaseMs: this.config.retryDelayMs,
+      },
+      this.lockClient
+    );
   }
 
   /**
@@ -158,83 +166,24 @@ export class BatchPaymentService {
       return this.simulateBatch(batchId, sourcePublicKey, request);
     }
 
-    let attempts = 0;
-    let lastError: Error | null = null;
+    const recordOperations = (status: 'success' | 'failed') => {
+      // #1521: Record per-batch, per-asset counters so each batch's metrics
+      // are independently observable and don't accumulate across batches.
+      request.payments.forEach((payment) => {
+        metricsService.incrementBatchPaymentOperation(batchId, payment.assetCode || 'XLM', status);
+      });
+    };
 
-    while (attempts < this.config.maxRetries) {
-      attempts++;
-      logger.info(`[Batch ${batchId}] Attempt ${attempts}/${this.config.maxRetries}`);
-
-      try {
-        // Fetch current sequence from network
-        const baseSequence = await this.sequenceManager.fetchSequenceFromNetwork(
-          sourcePublicKey,
-          this.server
-        );
-
-        // Acquire lock and get next sequence number
-        const lockValue = await this.sequenceManager.acquireLock(sourcePublicKey);
-
-        try {
-          // Calculate sequence number for this transaction
-          const sequenceNumber = await this.sequenceManager.getNextSequenceNumber(
-            sourcePublicKey,
-            baseSequence
-          );
-
-          // Build and submit transaction
-          const result = await this.buildAndSubmitTransaction(
-            batchId,
-            sourceKeypair,
-            sequenceNumber,
-            request.payments,
-            request.baseFee,
-            request.timeoutInSeconds
-          );
-
-          // Reset sequence counter after successful submission
-          await this.sequenceManager.resetSequenceCounter(sourcePublicKey, result.sequenceNumber);
-
-          // #1521: Record per-batch, per-asset counters so each batch's metrics
-          // are independently observable and don't accumulate across batches.
-          request.payments.forEach((payment) => {
-            const assetCode = payment.assetCode || 'XLM';
-            metricsService.incrementBatchPaymentOperation(batchId, assetCode, 'success');
-          });
-
-          logger.info(`[Batch ${batchId}] Successfully submitted transaction: ${result.transactionHash}`);
-          return result;
-        } finally {
-          await this.sequenceManager.releaseLock(sourcePublicKey, lockValue);
-        }
-      } catch (error) {
-        lastError = error as Error;
-        logger.error(`[Batch ${batchId}] Attempt ${attempts} failed: ${error}`);
-
-        // Record failed attempt metrics per batch
-        request.payments.forEach((payment) => {
-          const assetCode = payment.assetCode || 'XLM';
-          metricsService.incrementBatchPaymentOperation(batchId, assetCode, 'failed');
-        });
-
-        // If it's a sequence number error, retry immediately
-        if (error instanceof BatchPaymentError && error.type === BatchErrorType.SEQUENCE_CONFLICT) {
-          logger.warn(`[Batch ${batchId}] Sequence conflict, retrying...`);
-          continue;
-        }
-
-        // Wait before retrying for other errors
-        if (attempts < this.config.maxRetries) {
-          await this.delay(this.config.retryDelayMs * attempts);
-        }
-      }
+    try {
+      const result = await this.submitPayments(batchId, sourceKeypair, request);
+      recordOperations('success');
+      logger.info(`[Batch ${batchId}] Successfully submitted transaction: ${result.transactionHash}`);
+      return result;
+    } catch (error) {
+      recordOperations('failed');
+      logger.error(`[Batch ${batchId}] Batch payment failed: ${error}`);
+      throw error;
     }
-
-    throw new BatchPaymentError(
-      BatchErrorType.TRANSACTION_FAILED,
-      `Batch payment failed after ${this.config.maxRetries} attempts: ${lastError?.message}`,
-      { lastError }
-    );
     } finally {
       if (lock) {
         try {
@@ -326,114 +275,93 @@ export class BatchPaymentService {
   }
 
   /**
-   * Build and submit a Stellar transaction with multiple payment operations
+   * Build, sign and submit one transaction containing all payments, serialized
+   * with every other submission from the same source account.
    */
-  private async buildAndSubmitTransaction(
+  private async submitPayments(
     batchId: string,
     sourceKeypair: Keypair,
-    sequenceNumber: string,
-    payments: PaymentOperation[],
-    baseFee?: number,
-    timeoutInSeconds?: number
+    request: BatchPaymentRequest
   ): Promise<BatchPaymentResult> {
-    const sourcePublicKey = sourceKeypair.publicKey();
+    const { payments } = request;
+    const operations = payments.map((payment) =>
+      Operation.payment({
+        destination: payment.destination,
+        asset: this.createAsset(payment.assetCode, payment.assetIssuer),
+        amount: payment.amount,
+      })
+    );
 
-    // Create account object with the sequence number
-    const sourceAccount = new Account(sourcePublicKey, sequenceNumber);
+    const server = toSubmissionServer(this.server);
+    let loadError: unknown;
 
-    // Build transaction
-    const transaction = new TransactionBuilder(sourceAccount, {
-      fee: String(baseFee || 100), // Base fee in stroops
-      networkPassphrase: this.config.networkPassphrase,
-      timebounds: {
-        minTime: 0,
-        maxTime: Math.floor(Date.now() / 1000) + (timeoutInSeconds || 300),
-      },
-    });
-
-    // Add payment operations
-    payments.forEach((payment, index) => {
-      const asset = this.createAsset(payment.assetCode, payment.assetIssuer);
-
-      transaction.addOperation(
-        Operation.payment({
-          destination: payment.destination,
-          asset: asset,
-          amount: payment.amount,
-        })
-      );
-
-      logger.debug(`[Batch ${batchId}] Added payment operation ${index + 1}: ${payment.amount} to ${payment.destination}`);
-    });
-
-    // Build transaction
-    const builtTransaction = transaction.build();
-
-    // Sign transaction
-    builtTransaction.sign(sourceKeypair);
-
-    // Submit to network
-    logger.info(`[Batch ${batchId}] Submitting transaction with ${payments.length} operations`);
-    
     try {
-      const submitResponse = await this.server.submitTransaction(builtTransaction);
-      const feeCharged = this.getSubmittedTransactionFee(submitResponse);
+      const { response, transaction } = await this.submissionService.submitBuilt({
+        accountId: sourceKeypair.publicKey(),
+        flow: 'batch',
+        server: {
+          ...server,
+          loadAccount: async (accountId) => {
+            try {
+              return await server.loadAccount(accountId);
+            } catch (error) {
+              loadError = error;
+              throw error;
+            }
+          },
+        },
+        build: (sourceAccount) => {
+          const builder = new TransactionBuilder(sourceAccount, {
+            fee: String(request.baseFee || 100), // Base fee in stroops
+            networkPassphrase: this.config.networkPassphrase,
+            timebounds: {
+              minTime: 0,
+              maxTime: Math.floor(Date.now() / 1000) + (request.timeoutInSeconds || 300),
+            },
+          });
+          operations.forEach((operation) => builder.addOperation(operation));
+          const tx = builder.build();
+          tx.sign(sourceKeypair);
+          logger.info(`[Batch ${batchId}] Submitting transaction with ${payments.length} operations`);
+          return tx;
+        },
+      });
 
-      const result: BatchPaymentResult = {
-        transactionHash: submitResponse.hash,
+      return {
+        transactionHash: response.hash,
         successfulOps: payments.length,
         totalOps: payments.length,
-        feePaid: feeCharged,
-        sequenceNumber: sequenceNumber,
-        ledger: submitResponse.ledger,
+        feePaid: this.getSubmittedTransactionFee(response),
+        sequenceNumber: transaction.sequence,
+        ledger: response.ledger,
         timestamp: new Date(),
       };
+    } catch (error) {
+      throw this.toBatchError(error, error === loadError);
+    }
+  }
 
-      logger.info(
-        `[Batch ${batchId}] Transaction successful: hash=${submitResponse.hash}, fee=${feeCharged}, ledger=${submitResponse.ledger}`
-      );
-
-      return result;
-    } catch (error: unknown) {
-      logger.error(`[Batch ${batchId}] Transaction submission failed: ${error}`);
-      
-      // Check if it's a HorizonApi error with result codes
-      if (error && typeof error === 'object' && 'response' in error) {
-        const horizonError = error as {
-          extras?: {
-            result_codes?: {
-              operations?: string[];
-            };
-          };
-        };
-        
-        // Handle partial failure scenarios
-        if (horizonError.extras?.result_codes) {
-          const resultCodes = horizonError.extras.result_codes;
-          
-          logger.error(`[Batch ${batchId}] Result codes: ${JSON.stringify(resultCodes)}`);
-          
-          // If some operations succeeded, we can retry the failed ones
-          if (resultCodes.operations && Array.isArray(resultCodes.operations)) {
-            const failedOps = resultCodes.operations.filter(
-              (code: string) => code !== 'op_success'
-            );
-
-            if (failedOps.length > 0 && failedOps.length < payments.length) {
-              logger.warn(
-                `[Batch ${batchId}] Partial failure: ${failedOps.length}/${payments.length} operations failed`
-              );
-            }
-          }
-        }
-      }
-
-      throw new BatchPaymentError(
-        BatchErrorType.TRANSACTION_FAILED,
-        `Transaction submission failed: ${error}`,
+  private toBatchError(error: unknown, whileLoadingAccount: boolean): BatchPaymentError {
+    if (error instanceof SubmissionOutcomeUnknownError) {
+      return new BatchPaymentError(BatchErrorType.OUTCOME_UNKNOWN, error.message, {
+        transactionHash: error.transactionHash,
+      });
+    }
+    if (error instanceof AccountLockError) {
+      return new BatchPaymentError(BatchErrorType.ACCOUNT_BUSY, error.message);
+    }
+    if (whileLoadingAccount) {
+      return new BatchPaymentError(
+        BatchErrorType.NETWORK_ERROR,
+        `Failed to load account from Stellar network: ${error}`,
         { error }
       );
     }
+    return new BatchPaymentError(
+      isSequenceConflict(error) ? BatchErrorType.SEQUENCE_CONFLICT : BatchErrorType.TRANSACTION_FAILED,
+      `Transaction submission failed: ${error}`,
+      { error }
+    );
   }
 
   /**
@@ -613,13 +541,6 @@ export class BatchPaymentService {
       chunks.push(array.slice(i, i + chunkSize));
     }
     return chunks;
-  }
-
-  /**
-   * Delay utility function
-   */
-  private delay(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   /**

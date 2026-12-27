@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 
 interface CopyButtonProps {
   value: string;
@@ -7,25 +7,11 @@ interface CopyButtonProps {
   className?: string;
 }
 
-const COPY_RESET_MS = 2000;
-
 export const CopyButton = ({ value, label, className = '' }: CopyButtonProps) => {
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const { state: copyState, copy } = useCopyFeedback();
 
-  useEffect(() => {
-    if (copyState === 'idle') return undefined;
-
-    const timeoutId = window.setTimeout(() => setCopyState('idle'), COPY_RESET_MS);
-    return () => window.clearTimeout(timeoutId);
-  }, [copyState]);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopyState('copied');
-    } catch {
-      setCopyState('failed');
-    }
+  const handleCopy = () => {
+    void copy(value);
   };
 
   return (

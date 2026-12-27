@@ -11,6 +11,7 @@ mod tests {
     extern crate std;
 
     use anchorpoint_amm::{AMMClient, AMM};
+    use governance::{GovernanceContract, GovernanceContractClient};
     use sep41_token::{TokenContract, TokenContractClient};
     use soroban_sdk::{
         testutils::{Address as _, Ledger},
@@ -239,5 +240,215 @@ mod tests {
 
         assert!(cpu_used < 5_000_000, "Staking stake CPU regression!");
         assert!(mem_used < MAX_MEM, "Staking stake MEM regression!");
+    }
+
+    // ---------------------------------------------------------------------
+    // Per-function footprint budgets (#1807)
+    //
+    // Each benchmark below makes one call to a critical entry point, reads
+    // what that call used from Soroban's invocation meter, prints a
+    // `BENCH_FOOTPRINT` line and fails if anything is over its budget. The
+    // budgets are the regression thresholds; README.md lists them.
+    // ---------------------------------------------------------------------
+
+    /// Resources used by one top-level contract invocation.
+    struct Footprint {
+        cpu: i64,
+        mem: i64,
+        reads: u32,
+        writes: u32,
+        read_bytes: u32,
+        write_bytes: u32,
+    }
+
+    /// Upper bounds for a `Footprint`; going over any of them fails CI.
+    struct Budget {
+        cpu: i64,
+        mem: i64,
+        reads: u32,
+        writes: u32,
+    }
+
+    /// Ledger entry limits shared by every footprint benchmark.
+    const MAX_READ_ENTRIES: u32 = 20;
+    const MAX_WRITE_ENTRIES: u32 = 15;
+
+    /// What the most recent top-level invocation on `env` used.
+    fn last_footprint(env: &Env) -> Footprint {
+        let r = env.cost_estimate().resources();
+        Footprint {
+            cpu: r.instructions,
+            mem: r.mem_bytes,
+            reads: r.disk_read_entries + r.memory_read_entries,
+            writes: r.write_entries,
+            read_bytes: r.disk_read_bytes,
+            write_bytes: r.write_bytes,
+        }
+    }
+
+    fn check_budget(name: &str, f: &Footprint, budget: &Budget) {
+        std::println!(
+            "BENCH_FOOTPRINT {name} cpu={} mem={} reads={} writes={} read_bytes={} write_bytes={}",
+            f.cpu,
+            f.mem,
+            f.reads,
+            f.writes,
+            f.read_bytes,
+            f.write_bytes
+        );
+        assert!(f.cpu <= budget.cpu, "{name}: cpu {} over budget {}", f.cpu, budget.cpu);
+        assert!(f.mem <= budget.mem, "{name}: mem {} over budget {}", f.mem, budget.mem);
+        assert!(
+            f.reads <= budget.reads,
+            "{name}: {} ledger reads over budget {}",
+            f.reads,
+            budget.reads
+        );
+        assert!(
+            f.writes <= budget.writes,
+            "{name}: {} ledger writes over budget {}",
+            f.writes,
+            budget.writes
+        );
+    }
+
+    fn budget(cpu: i64) -> Budget {
+        Budget {
+            cpu,
+            mem: MAX_MEM as i64,
+            reads: MAX_READ_ENTRIES,
+            writes: MAX_WRITE_ENTRIES,
+        }
+    }
+
+    /// An initialized AMM pool and a user holding 2_000 of each pool token.
+    fn amm_setup(env: &Env) -> (AMMClient<'static>, Address, Address) {
+        let admin = Address::generate(env);
+        let user = Address::generate(env);
+        let token_a = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        let token_b = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        StellarAssetClient::new(env, &token_a).mint(&user, &2_000);
+        StellarAssetClient::new(env, &token_b).mint(&user, &2_000);
+
+        let amm = AMMClient::new(env, &env.register(AMM, ()));
+        amm.initialize(&admin, &token_a, &token_b);
+        (amm, user, token_a)
+    }
+
+    /// A staking contract funded for rewards, with `user` holding 2_000
+    /// of the staked token. The clock starts at 1.
+    fn staking_setup(env: &Env) -> (StakingContractClient<'static>, Address) {
+        let admin = Address::generate(env);
+        let user = Address::generate(env);
+        let token = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        let token_client = StellarAssetClient::new(env, &token);
+        token_client.mint(&user, &2_000);
+
+        let staking_id = env.register(StakingContract, ());
+        let staking = StakingContractClient::new(env, &staking_id);
+        staking.initialize(&admin, &token, &10_000_000, &0);
+        token_client.mint(&staking_id, &1_000_000);
+        env.ledger().with_mut(|ledger| ledger.timestamp = 1);
+        (staking, user)
+    }
+
+    #[test]
+    fn benchmark_footprint_amm_deposit() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (amm, user, _) = amm_setup(&env);
+
+        amm.deposit(&user, &1_000, &1_000);
+        check_budget("amm_deposit", &last_footprint(&env), &budget(10_000_000));
+    }
+
+    #[test]
+    fn benchmark_footprint_amm_withdraw() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (amm, user, _) = amm_setup(&env);
+        let shares = amm.deposit(&user, &1_000, &1_000);
+
+        amm.withdraw(&user, &(shares / 2));
+        check_budget("amm_withdraw", &last_footprint(&env), &budget(10_000_000));
+    }
+
+    #[test]
+    fn benchmark_footprint_amm_swap() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (amm, user, token_a) = amm_setup(&env);
+        amm.deposit(&user, &1_000, &1_000);
+
+        amm.swap(&user, &token_a, &100, &1);
+        check_budget("amm_swap", &last_footprint(&env), &budget(5_000_000));
+    }
+
+    #[test]
+    fn benchmark_footprint_staking_stake() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (staking, user) = staking_setup(&env);
+
+        staking.stake(&user, &1_000, &0);
+        check_budget("staking_stake", &last_footprint(&env), &budget(5_000_000));
+    }
+
+    #[test]
+    fn benchmark_footprint_staking_claim() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (staking, user) = staking_setup(&env);
+        staking.stake(&user, &1_000, &0);
+        env.ledger().with_mut(|ledger| ledger.timestamp += 1);
+
+        staking.claim_rewards(&user);
+        check_budget("staking_claim", &last_footprint(&env), &budget(5_000_000));
+    }
+
+    #[test]
+    fn benchmark_footprint_governance_execute() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let creator = Address::generate(&env);
+        let voter = Address::generate(&env);
+
+        // Votes are checked against the voter's token balance (token id 1).
+        let token_id = env.register(TokenContract, ());
+        let token = TokenContractClient::new(&env, &token_id);
+        token.initialize(
+            &admin,
+            &7u32,
+            &String::from_str(&env, "Vote"),
+            &String::from_str(&env, "VOTE"),
+        );
+        token.mint(&voter, &1, &10_000);
+
+        let gov = GovernanceContractClient::new(&env, &env.register(GovernanceContract, ()));
+        gov.initialize(&admin, &token_id);
+        gov.allocate_credits(&admin, &voter, &10_000);
+        gov.set_min_quorum_bps(&admin, &100);
+        let proposal_id = gov.create_proposal(
+            &creator,
+            &String::from_str(&env, "Benchmark"),
+            &String::from_str(&env, "Governance execute benchmark"),
+            &86_400,
+        );
+        gov.vote(&voter, &proposal_id, &true, &100);
+        env.ledger().with_mut(|ledger| ledger.timestamp += 86_401);
+
+        gov.execute_proposal(&admin, &proposal_id);
+        check_budget(
+            "governance_execute",
+            &last_footprint(&env),
+            &budget(5_000_000),
+        );
     }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { copyToClipboard } from '../lib/clipboard';
 
 /** How long the "Copied!" confirmation stays on screen. */
 export const COPY_FEEDBACK_MS = 2000;
@@ -20,14 +21,11 @@ export function useCopyFeedback() {
   }, [state]);
 
   const copy = useCallback(async (value: string): Promise<boolean> => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setState('copied');
-      return true;
-    } catch {
-      setState('failed');
-      return false;
-    }
+    // Every copy path goes through the shared guard so a secret-shaped value is
+    // refused (and never logged) no matter which component triggered the copy.
+    const copied = await copyToClipboard(value);
+    setState(copied ? 'copied' : 'failed');
+    return copied;
   }, []);
 
   return { state, copy };

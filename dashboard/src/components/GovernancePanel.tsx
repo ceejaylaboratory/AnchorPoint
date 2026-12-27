@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Clock, Vote } from 'lucide-react';
+import { formatCryptoAmount } from '../lib/amountFormat';
 
 export interface Proposal {
   id: string;
@@ -168,12 +169,12 @@ export const GovernancePanel: React.FC<GovernancePanelProps> = ({
           <h2 className="text-lg font-bold text-slate-100">{selected.title}</h2>
           <p className="text-sm text-slate-400">{selected.description}</p>
           <div className="text-xs text-slate-400">
-            Your voting power: <strong className="text-slate-100 font-mono">{selected.votingPower}</strong>
+            Your voting power: <strong className="text-slate-100 font-mono">{formatCryptoAmount(selected.votingPower, { decimals: 2, minDecimals: 0 })}</strong>
           </div>
           <div className="space-y-2">
             <div className="flex justify-between text-xs font-mono">
-              <span className="text-emerald-400">For: {selected.votesFor.toLocaleString()}</span>
-              <span className="text-rose-400">Against: {selected.votesAgainst.toLocaleString()}</span>
+              <span className="text-emerald-400">For: {formatCryptoAmount(selected.votesFor, { decimals: 2, minDecimals: 0 })}</span>
+              <span className="text-rose-400">Against: {formatCryptoAmount(selected.votesAgainst, { decimals: 2, minDecimals: 0 })}</span>
             </div>
             <div className="h-2 rounded-full bg-slate-800 overflow-hidden" aria-hidden="true">
               <div className="h-full bg-emerald-500" style={{ width: `${forPct}%` }} />

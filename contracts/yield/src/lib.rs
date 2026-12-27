@@ -21,6 +21,8 @@ use soroban_sdk::{
 const PRECISION: i128 = 1_000_000_000_000_000_000;
 // Basis points denominator: 10,000 (100% = 10,000 bps)
 const BPS_DENOMINATOR: i128 = 10_000;
+// Maximum combined harvest fees: 50% (5,000 bps) so depositors always keep at least half of yield
+const MAX_TOTAL_FEE_BPS: u32 = 5_000;
 // Default performance fee: 2% (200 bps)
 const DEFAULT_PERFORMANCE_FEE_BPS: u32 = 200;
 // Default caller bounty: 0.5% (50 bps)
@@ -120,6 +122,10 @@ impl YieldDistribution {
     /// Configure the revenue distributor contract that receives harvest performance fees.
     pub fn set_revenue_distributor(env: Env, admin: Address, distributor: Address) {
         Self::_require_admin(&env, &admin);
+        assert!(
+            distributor != env.current_contract_address(),
+            "invalid fee recipient"
+        );
         env.storage()
             .instance()
             .set(&DataKey::RevenueDistributor, &distributor);
@@ -140,8 +146,8 @@ impl YieldDistribution {
     pub fn set_fees(env: Env, admin: Address, performance_fee_bps: u32, caller_bounty_bps: u32) {
         Self::_require_admin(&env, &admin);
         assert!(
-            performance_fee_bps as i128 + caller_bounty_bps as i128 <= BPS_DENOMINATOR,
-            "fees exceed 100%"
+            performance_fee_bps as i128 + caller_bounty_bps as i128 <= MAX_TOTAL_FEE_BPS as i128,
+            "fees exceed max"
         );
         env.storage()
             .instance()
@@ -1626,14 +1632,28 @@ mod tests {
         // 3% performance fee (300 bps), 1% caller bounty (100 bps)
         client.set_fees(&admin, &300, &100);
         assert_eq!(client.get_fees(), (300, 100));
+
+        // Boundary: 0 bps and exact MAX_TOTAL_FEE_BPS (5000 bps) are allowed
+        client.set_fees(&admin, &0, &0);
+        assert_eq!(client.get_fees(), (0, 0));
+        client.set_fees(&admin, &4500, &500);
+        assert_eq!(client.get_fees(), (4500, 500));
     }
 
     #[test]
-    #[should_panic(expected = "fees exceed 100%")]
-    fn test_fees_cannot_exceed_100_percent() {
+    #[should_panic(expected = "fees exceed max")]
+    fn test_fees_cannot_exceed_max_bps() {
         let (env, contract_id, admin, _alice, _bob, _reward_token, _stake_token) = setup();
         let client = YieldDistributionClient::new(&env, &contract_id);
-        client.set_fees(&admin, &9000, &2000);
+        client.set_fees(&admin, &4501, &500);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid fee recipient")]
+    fn test_revenue_distributor_rejects_self_address() {
+        let (env, contract_id, admin, _alice, _bob, _reward_token, _stake_token) = setup();
+        let client = YieldDistributionClient::new(&env, &contract_id);
+        client.set_revenue_distributor(&admin, &contract_id);
     }
 
     #[test]

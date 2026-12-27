@@ -2,6 +2,8 @@ import { Job } from 'bullmq';
 import {
   queueConnection,
   QUEUE_NAMES,
+  defaultQueueOptions,
+  jobTypeConfigs,
   notificationQueueOptions,
   routeFailedNotificationToDlq,
   retryNotificationDlqJob,
@@ -115,5 +117,26 @@ describe('Notification dead-letter queue (#1199)', () => {
 
     expect(await retryNotificationDlqJob('missing', dlq, queue)).toBeNull();
     expect(queue.add).not.toHaveBeenCalled();
+  });
+});
+
+describe('BullMQ job reliability policies (#1757)', () => {
+  it('bounds retries and failed job retention on defaultQueueOptions', () => {
+    expect(defaultQueueOptions.defaultJobOptions).toMatchObject({
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 2000 },
+      removeOnFail: { age: 7 * 24 * 3600, count: 500 },
+    });
+  });
+
+  it('configures explicit retry and exponential backoff for KYC_EXPIRY and FEE_REPORT', () => {
+    expect(jobTypeConfigs.KYC_EXPIRY).toMatchObject({
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 5000 },
+    });
+    expect(jobTypeConfigs.FEE_REPORT).toMatchObject({
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 3000 },
+    });
   });
 });

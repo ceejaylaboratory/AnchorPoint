@@ -38,6 +38,20 @@ pub struct UpgradeProposal {
     pub new_schema_version: u32,
 }
 
+/// Minimum delay, in seconds, between an upgrade proposal and its execution.
+///
+/// Even with 3 of 5 approvals the new WASM cannot be installed before this
+/// window has passed, which gives the remaining administrators time to review
+/// the proposed hash and `cancel_upgrade` it.
+pub const UPGRADE_TIMELOCK_SECONDS: u64 = 48 * 60 * 60;
+
+/// Returns true once `UPGRADE_TIMELOCK_SECONDS` have passed since `proposal`
+/// was created.
+fn timelock_elapsed(env: &Env, proposal: &UpgradeProposal) -> bool {
+    let unlocks_at = proposal.proposed_at.saturating_add(UPGRADE_TIMELOCK_SECONDS);
+    env.ledger().timestamp() >= unlocks_at
+}
+
 #[contract]
 pub struct UpgradeableContract;
 
@@ -176,7 +190,10 @@ impl UpgradeableContract {
     /// Approves a pending upgrade proposal.
     ///
     /// Any administrator can approve a pending proposal (except the proposer who already approved).
-    /// Requires 3 out of 5 approvals to execute.
+    /// Requires 3 out of 5 approvals to execute. If the third approval lands
+    /// before `UPGRADE_TIMELOCK_SECONDS` have passed since the proposal, the
+    /// upgrade is not executed yet; call `execute_approved_upgrade` once the
+    /// timelock has elapsed.
     ///
     /// # Arguments
     /// * `admin` - The administrator approving the upgrade.
@@ -227,8 +244,8 @@ impl UpgradeableContract {
         let admin_clone = admin.clone();
         let approval_count = proposal.approval_count;
 
-        // Check if we have 3 approvals (3 out of 5)
-        if proposal.approval_count >= 3 {
+        // Check if we have 3 approvals (3 out of 5) and the timelock has elapsed
+        if proposal.approval_count >= 3 && timelock_elapsed(&env, &proposal) {
             // Execute the upgrade (includes schema version validation)
             Self::execute_upgrade(env.clone(), proposal);
         } else {
@@ -245,6 +262,47 @@ impl UpgradeableContract {
             ),
             (admin_clone, approval_count),
         );
+    }
+
+    /// Executes a pending upgrade that already has 3 out of 5 approvals, once
+    /// `UPGRADE_TIMELOCK_SECONDS` have passed since it was proposed.
+    ///
+    /// # Arguments
+    /// * `admin` - The administrator triggering the execution.
+    ///
+    /// # Panics
+    /// Panics if the caller is not an administrator, there's no pending proposal,
+    /// the proposal has fewer than 3 approvals, or the timelock has not elapsed.
+    pub fn execute_approved_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+
+        // Verify caller is an administrator
+        let admin_list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminList)
+            .expect("not initialized");
+        if !admin_list.iter().any(|a| a == admin) {
+            panic!("caller is not an administrator");
+        }
+
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeProposal)
+            .expect("no pending proposal");
+
+        if proposal.executed {
+            panic!("proposal already executed");
+        }
+        if proposal.approval_count < 3 {
+            panic!("insufficient approvals");
+        }
+        if !timelock_elapsed(&env, &proposal) {
+            panic!("timelock not elapsed");
+        }
+
+        Self::execute_upgrade(env, proposal);
     }
 
     /// Executes an upgrade that has received sufficient approvals.
@@ -538,8 +596,14 @@ impl UpgradeableContract {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger};
     use soroban_sdk::Env;
+
+    /// Advance the ledger clock past the upgrade timelock.
+    fn pass_timelock(env: &Env) {
+        let now = env.ledger().timestamp();
+        env.ledger().set_timestamp(now + UPGRADE_TIMELOCK_SECONDS);
+    }
 
     fn setup_contract() -> (Env, UpgradeableContractClient<'static>, Vec<Address>) {
         let env = Env::default();
@@ -658,6 +722,7 @@ mod test {
 
         // Gather 2 more approvals to reach the 3/5 threshold and trigger
         // execute_upgrade where the schema check lives.
+        pass_timelock(&env);
         client.approve_upgrade(&admin_list.get(1).unwrap());
         client.approve_upgrade(&admin_list.get(2).unwrap());
     }
@@ -683,6 +748,7 @@ mod test {
         // Two more approvals reach the 3/5 threshold.
         // The test may panic at the deployer level but must NOT panic with
         // "schema version mismatch".
+        pass_timelock(&env);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.approve_upgrade(&admin_list.get(1).unwrap());
             client.approve_upgrade(&admin_list.get(2).unwrap());
@@ -720,6 +786,7 @@ mod test {
         );
 
         // Approve to trigger execution; catch any panic from deployer.
+        pass_timelock(&env);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.approve_upgrade(&admin_list.get(1).unwrap());
             client.approve_upgrade(&admin_list.get(2).unwrap());
@@ -735,5 +802,100 @@ mod test {
                 "Guard incorrectly rejected matching schema version: {msg}"
             );
         }
+    }
+
+    // ── Timelock tests ───────────────────────────────────────────────────────
+
+    /// Propose an upgrade that requires schema version 99, so reaching
+    /// `execute_upgrade` panics with "schema version mismatch" before any WASM
+    /// swap. That panic is how the tests below observe that execution ran.
+    fn propose_and_approve(
+        env: &Env,
+        client: &UpgradeableContractClient,
+        admin_list: &Vec<Address>,
+        approvals: u32,
+    ) {
+        let wasm_hash = BytesN::from_array(env, &[3u8; 32]);
+        client.propose_upgrade(
+            &admin_list.get(0).unwrap(),
+            &wasm_hash,
+            &99u32,
+            &100u32,
+        );
+        for i in 1..approvals {
+            client.approve_upgrade(&admin_list.get(i).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_threshold_before_timelock_does_not_execute() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        let proposal = client.get_upgrade_proposal().expect("proposal should exist");
+        assert_eq!(proposal.approval_count, 3);
+        assert!(!proposal.executed);
+        assert_eq!(client.version(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "timelock not elapsed")]
+    fn test_execute_one_second_before_timelock_panics() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        env.ledger().set_timestamp(UPGRADE_TIMELOCK_SECONDS - 1);
+        client.execute_approved_upgrade(&admin_list.get(0).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "schema version mismatch")]
+    fn test_execute_at_timelock_runs_upgrade() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        env.ledger().set_timestamp(UPGRADE_TIMELOCK_SECONDS);
+        client.execute_approved_upgrade(&admin_list.get(3).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "schema version mismatch")]
+    fn test_third_approval_after_timelock_executes() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 2);
+
+        pass_timelock(&env);
+        client.approve_upgrade(&admin_list.get(2).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient approvals")]
+    fn test_execute_without_threshold_panics() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 2);
+
+        pass_timelock(&env);
+        client.execute_approved_upgrade(&admin_list.get(0).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "caller is not an administrator")]
+    fn test_execute_by_non_admin_panics() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        pass_timelock(&env);
+        client.execute_approved_upgrade(&Address::generate(&env));
+    }
+
+    #[test]
+    fn test_cancel_during_timelock_removes_approved_proposal() {
+        let (env, client, admin_list) = setup_contract();
+        propose_and_approve(&env, &client, &admin_list, 3);
+
+        client.cancel_upgrade(&admin_list.get(4).unwrap());
+        assert!(client.get_upgrade_proposal().is_none());
+        assert!(!client.has_approved(&admin_list.get(0).unwrap()));
+        assert_eq!(client.version(), 1);
     }
 }

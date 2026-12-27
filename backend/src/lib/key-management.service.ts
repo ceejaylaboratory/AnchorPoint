@@ -941,6 +941,7 @@ export async function verifyDecryptionCapabilityOnStartup(env: {
   STELLAR_FEE_BUMP_SECRET?: string;
   RELAYER_SECRET_KEY?: string;
   WEBHOOK_SECRET?: string;
+  HORIZON_WEBHOOK_SECRET?: string;
   SIGNING_KEY?: string;
 }): Promise<boolean> {
   const candidates = [
@@ -951,6 +952,7 @@ export async function verifyDecryptionCapabilityOnStartup(env: {
     env.STELLAR_FEE_BUMP_SECRET,
     env.RELAYER_SECRET_KEY,
     env.WEBHOOK_SECRET,
+    env.HORIZON_WEBHOOK_SECRET,
     env.SIGNING_KEY,
   ].filter(isEncryptedEnvValue);
 

@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Request, Response, NextFunction } from 'express';
 import { config } from '../../config/env';
 import logger from '../../utils/logger';
+import { defaultWebhookDedupeStore } from '../../services/webhook-dedupe.service';
 
 export interface HorizonWebhookSignatureOptions {
   /**
@@ -282,13 +283,13 @@ export function createHorizonWebhookMiddleware(
 
     const rawBody = extractRawBody(req);
 
-    // Check HMAC over `${rawTimestamp}.${rawBody}` as well as raw `rawBody` (when timestamp came from header/body)
-    const expectedWithTimestamp = computeHorizonSignature(rawBody, secret, String(rawTimestamp));
-    const expectedRawOnly = computeHorizonSignature(rawBody, secret);
-
+    // A digest over the body alone only proves freshness when the timestamp is
+    // part of that body. Accepting it next to a header timestamp would let anyone
+    // replay a captured request by sending a new header.
+    const timestampIsInBody = parsed.timestamp === undefined && fallbackHeaderTs === undefined;
     const isValid =
-      safeCompare(expectedWithTimestamp, parsed.signature) ||
-      safeCompare(expectedRawOnly, parsed.signature);
+      safeCompare(computeHorizonSignature(rawBody, secret, String(rawTimestamp)), parsed.signature) ||
+      (timestampIsInBody && safeCompare(computeHorizonSignature(rawBody, secret), parsed.signature));
 
     if (!isValid) {
       logger.warn('Horizon webhook HMAC signature verification failed', {
@@ -296,6 +297,22 @@ export function createHorizonWebhookMiddleware(
       });
       res.status(401).json({ error: 'invalid_signature' });
       return;
+    }
+
+    const rawEventId =
+      req.headers['x-webhook-id'] ??
+      req.headers['x-event-id'] ??
+      req.headers['idempotency-key'];
+    const eventId = Array.isArray(rawEventId) ? rawEventId[0] : rawEventId;
+    if (typeof eventId === 'string' && eventId.trim() !== '') {
+      if (!defaultWebhookDedupeStore.recordIfNew(`horizon:${eventId.trim()}`)) {
+        logger.info('Duplicate Horizon webhook delivery ignored', {
+          eventId: eventId.trim(),
+          path: req.path,
+        });
+        res.status(200).json({ status: 'duplicate', ignored: true });
+        return;
+      }
     }
 
     next();

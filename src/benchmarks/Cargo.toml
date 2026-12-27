@@ -8,5 +8,6 @@ soroban-sdk = "26.0.1"
 
 [dev-dependencies]
 anchorpoint-amm = { path = "../../src/amm" }
+governance = { path = "../../src/governance" }
 sep41-token = { path = "../../src/token" }
 staking = { path = "../../src/staking" }

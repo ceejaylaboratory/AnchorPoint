@@ -34,6 +34,9 @@ const PRECISION: i128 = 1_000_000_000_000_000_000;
 /// Basis points denominator (10_000 = 100%).
 const MAX_BPS: i128 = 10_000;
 
+/// Maximum emergency-withdraw penalty in basis points (50% = 5_000 bps).
+const MAX_EMERGENCY_FEE_BPS: i128 = 5_000;
+
 /// Default emergency-withdraw penalty in basis points (10% = 1_000 bps).
 const DEFAULT_EMERGENCY_FEE_BPS: i128 = 1_000;
 
@@ -450,7 +453,7 @@ impl LiquidStaking {
     ///
     /// # Arguments
     /// * `caller`   – Must be the contract admin
-    /// * `fee_bps`  – New fee in basis points (0–10_000)
+    /// * `fee_bps`  – New fee in basis points (0–MAX_EMERGENCY_FEE_BPS)
     pub fn set_emergency_fee(env: Env, caller: Address, fee_bps: i128) {
         caller.require_auth();
 
@@ -462,7 +465,10 @@ impl LiquidStaking {
         if caller != admin {
             panic_with_error!(env, Error::OnlyAdmin);
         }
-        assert!(fee_bps >= 0 && fee_bps <= MAX_BPS, "fee_bps out of range");
+        assert!(
+            fee_bps >= 0 && fee_bps <= MAX_EMERGENCY_FEE_BPS,
+            "fee_bps out of range"
+        );
 
         env.storage().instance().set(&DataKey::EmergencyFeeBps, &fee_bps);
         env.events()
@@ -1435,6 +1441,30 @@ mod tests {
         let token_client = TokenClient::new(&env, &stake_token);
         assert_eq!(token_client.balance(&alice), 1_000_000);
         assert_eq!(token_client.balance(&admin), 0);
+    }
+
+    #[test]
+    fn test_emergency_fee_at_max_boundary() {
+        let (env, ls_id, _, admin, _, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        client.set_emergency_fee(&admin, &5_000);
+        assert_eq!(client.get_emergency_fee(), 5_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "fee_bps out of range")]
+    fn test_emergency_fee_rejects_above_max() {
+        let (env, ls_id, _, admin, _, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        client.set_emergency_fee(&admin, &5_001);
+    }
+
+    #[test]
+    #[should_panic(expected = "fee_bps out of range")]
+    fn test_emergency_fee_rejects_negative() {
+        let (env, ls_id, _, admin, _, _, _) = setup();
+        let client = LiquidStakingClient::new(&env, &ls_id);
+        client.set_emergency_fee(&admin, &-1);
     }
 
     // ── Reentrancy guard tests ──────────────────────────────────────────────
