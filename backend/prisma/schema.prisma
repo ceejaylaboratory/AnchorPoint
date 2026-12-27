@@ -183,6 +183,10 @@ model Transaction {
   // SEP-24 claimable balance deposits to unfunded / no-trustline accounts
   claimableBalanceId  String?
 
+  // SEP-24 interactive requests only: hash identifying the request, so that
+  // concurrent duplicates cannot create a second transaction.
+  sep24RequestKey     String?        @unique
+
    @@index([userId])
    @@index([type])
    @@index([status])
