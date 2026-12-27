@@ -220,6 +220,7 @@ export const DepositForm = ({
     register,
     handleSubmit,
     watch,
+    formState: { isSubmitting },
     reset,
     formState: { errors, touchedFields, isSubmitted },
   } = useForm<FormValues>({
