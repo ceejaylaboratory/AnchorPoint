@@ -7,6 +7,7 @@ import logger from '../utils/logger';
 import prisma from '../lib/prisma';
 import { traceAsync, SpanKind } from '../utils/tracing';
 import { metricsService } from './metrics.service';
+import { stellarSubmissionService, SubmissionServer } from './stellar-submission.service';
 
 type FailoverProvider = 'horizon' | 'soroban-rpc';
 
@@ -272,6 +273,34 @@ export class StellarService {
   }
 
   /**
+   * Horizon access for the submission coordinator. Reads use normal failover,
+   * but each submit is a single attempt on a single node: the coordinator has
+   * to see every ambiguous failure to avoid paying twice. Resends of the same
+   * envelope rotate through the configured nodes.
+   */
+  private submissionServer(): SubmissionServer {
+    return {
+      loadAccount: (accountId) => this.withHorizonFailover((server) => server.loadAccount(accountId)),
+      getTransaction: (hash) =>
+        this.withHorizonFailover((server) => server.transactions().transaction(hash).call()),
+      submitTransaction: async (tx, attempt) => {
+        const nodes = this.orderedNodeIndices('horizon');
+        const index = nodes[attempt % nodes.length];
+        try {
+          const response = await new Horizon.Server(this.horizonUrls[index]).submitTransaction(tx);
+          this.recordNodeSuccess('horizon', index);
+          return response;
+        } catch (error) {
+          if (this.isFailoverError(error)) {
+            this.recordNodeFailure('horizon', index, this.failureReason(error));
+          }
+          throw error;
+        }
+      },
+    };
+  }
+
+  /**
    * Probes degraded endpoints and restores primary routing once healthy.
    */
   public async probeDegradedNodes(): Promise<number> {
@@ -489,13 +518,13 @@ export class StellarService {
    * for the asset (e.g. newly created / unfunded accounts).
    *
    * Flow:
-   *  1. Load the anchor's distribution account to get the sequence number.
-   *  2. Check whether the recipient holds a trustline via `hasTrustline`.
-   *  3a. Trustline present  → build a standard `Payment` operation.
-   *  3b. Trustline absent   → build a `CreateClaimableBalance` operation so
+   *  1. Check whether the recipient holds a trustline via `hasTrustline`.
+   *  2a. Trustline present  → build a standard `Payment` operation.
+   *  2b. Trustline absent   → build a `CreateClaimableBalance` operation so
    *      the recipient can claim the funds once they establish a trustline.
-   *  4. Sign with `senderSecret`, submit to Horizon, and return the result.
-   *  5. When `transactionId` is given and the fallback path was taken, persist
+   *  3. Under the sender's submission lock, load its sequence number, sign
+   *     with `senderSecret` and submit to Horizon.
+   *  4. When `transactionId` is given and the fallback path was taken, persist
    *     the claimable balance ID on the transaction record.
    *
    * Returns an object with `hash` (transaction hash) and optionally
@@ -514,10 +543,6 @@ export class StellarService {
 
     const senderKeypair = Keypair.fromSecret(senderSecret);
     const networkPassphrase = this.getPassphrase();
-
-    const senderAccount = await this.withHorizonFailover((server) =>
-      server.loadAccount(senderKeypair.publicKey()),
-    );
 
     const asset = new Asset(assetCode, assetIssuer);
 
@@ -555,17 +580,22 @@ export class StellarService {
       });
     }
 
-    const tx = new TransactionBuilder(senderAccount, {
-      fee: config.STELLAR_BASE_FEE || '100',
-      networkPassphrase,
-    })
-      .addOperation(operation as Parameters<TransactionBuilder['addOperation']>[0])
-      .setTimeout(30)
-      .build();
-
-    tx.sign(senderKeypair);
-
-    const response = await this.withHorizonFailover((activeServer) => activeServer.submitTransaction(tx));
+    const { response } = await stellarSubmissionService.submitBuilt({
+      accountId: senderKeypair.publicKey(),
+      server: this.submissionServer(),
+      flow: 'payment',
+      build: (senderAccount) => {
+        const tx = new TransactionBuilder(senderAccount, {
+          fee: config.STELLAR_BASE_FEE || '100',
+          networkPassphrase,
+        })
+          .addOperation(operation as Parameters<TransactionBuilder['addOperation']>[0])
+          .setTimeout(30)
+          .build();
+        tx.sign(senderKeypair);
+        return tx;
+      },
+    });
 
     logger.info(`Payment submitted: ${response.hash}`, {
       recipient: recipientPublicKey,
@@ -802,7 +832,11 @@ export class StellarService {
         );
       }
 
-      const response = await this.withHorizonFailover((server) => server.submitTransaction(finalTx));
+      const response = await stellarSubmissionService.submitSigned({
+        transaction: finalTx,
+        server: this.submissionServer(),
+        flow: 'client',
+      });
       logger.info(`Transaction submitted successfully: ${response.hash}`);
       return response;
     } catch (error: any) {

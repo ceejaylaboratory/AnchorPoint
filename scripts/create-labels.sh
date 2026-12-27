@@ -4,9 +4,6 @@ set -euo pipefail
 
 OWNER="ceejaylaboratory"
 REPO="AnchorPoint"
-TOKEN="${GITHUB_TOKEN:-}"
-API="https://api.github.com/repos/${OWNER}/${REPO}/labels"
-AUTH_HEADER="Authorization: token ${TOKEN}"
 
 create_label() {
   local name="$1"
@@ -21,24 +18,18 @@ create_label() {
     '{name: $name, color: $color, description: $description}')
 
   local response
-  response=$(curl -s -w "\n%{http_code}" -X POST \
-    -H "$AUTH_HEADER" \
+  if response=$(gh api \
+    --method POST \
     -H "Accept: application/vnd.github+json" \
-    -H "Content-Type: application/json" \
-    "$API" \
-    -d "$payload")
-
-  local http_code
-  http_code=$(echo "$response" | tail -1)
-  local body
-  body=$(echo "$response" | head -n -1)
-
-  if [[ "$http_code" == "201" ]]; then
+    "repos/${OWNER}/${REPO}/labels" \
+    --input - <<<"$payload" 2>&1); then
     echo "✅ Label created: ${name}"
-  elif [[ "$http_code" == "422" ]]; then
+  elif [[ "$response" == *already_exists* ]]; then
     echo "⚠️  Label already exists: ${name}"
   else
-    echo "❌ Failed (HTTP ${http_code}): ${name} — $(echo "$body" | jq -r '.message // .')"
+    echo "❌ Failed to create label: ${name}" >&2
+    echo "   Response: ${response}" >&2
+    return 1
   fi
   sleep 0.5
 }

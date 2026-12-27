@@ -1,11 +1,19 @@
-import { softDeleteKycCustomer, queueKycDocumentPurge, processKycDocumentPurgeQueue, getRetentionCutoff } from '../services/data-retention.service';
+import {
+  softDeleteKycCustomer,
+  queueKycDocumentPurge,
+  processKycDocumentPurgeQueue,
+  getRetentionCutoff,
+  getPiiRetentionPolicy,
+  getDaysCutoff,
+  runPiiRetentionWorkflow,
+} from '../services/data-retention.service';
 import prisma from '../lib/prisma';
 
 jest.mock('../lib/prisma');
 jest.mock('../lib/redis', () => ({
   redis: {
-    lPush: jest.fn().mockResolvedValue(1),
-    rPop: jest.fn().mockResolvedValue(null),
+    lpush: jest.fn().mockResolvedValue(1),
+    rpop: jest.fn().mockResolvedValue(null),
   },
 }));
 jest.mock('../services/storage-provider.service', () => ({
@@ -53,7 +61,7 @@ describe('Data Retention Service', () => {
       const { redis } = await import('../lib/redis');
       await queueKycDocumentPurge('user-123');
 
-      expect(redis.lPush).toHaveBeenCalledWith(
+      expect(redis.lpush).toHaveBeenCalledWith(
         'kyc_document_purge',
         expect.stringContaining('user-123')
       );
@@ -63,7 +71,7 @@ describe('Data Retention Service', () => {
   describe('processKycDocumentPurgeQueue', () => {
     it('should process and return count', async () => {
       const { redis } = await import('../lib/redis');
-      (redis.rPop as jest.Mock)
+      (redis.rpop as jest.Mock)
         .mockResolvedValueOnce(JSON.stringify({ userId: 'user-123' }))
         .mockResolvedValueOnce(null);
 
@@ -75,6 +83,28 @@ describe('Data Retention Service', () => {
       const count = await processKycDocumentPurgeQueue();
 
       expect(count).toBe(1);
+    });
+  });
+
+  describe('PII retention policy and workflow', () => {
+    it('reads env-driven retention days with defaults', () => {
+      process.env.PII_RETENTION_LOG_DAYS = '45';
+      const policy = getPiiRetentionPolicy();
+      expect(policy.logDays).toBe(45);
+      expect(policy.sessionDays).toBe(30);
+      delete process.env.PII_RETENTION_LOG_DAYS;
+    });
+
+    it('computes day-based retention cutoff accurately', () => {
+      const cutoff = getDaysCutoff(30, new Date('2026-02-01T00:00:00Z'));
+      expect(cutoff.toISOString().startsWith('2026-01-02')).toBe(true);
+    });
+
+    it('runs idempotent PII retention workflow preserving financial records', async () => {
+      (prisma.kycCustomer.deleteMany as jest.Mock).mockResolvedValue({ count: 2 });
+      const summary = await runPiiRetentionWorkflow(new Date('2026-06-01T00:00:00Z'));
+      expect(summary.kycPurged).toBe(2);
+      expect(summary.documentsPurged).toBe(0);
     });
   });
 });

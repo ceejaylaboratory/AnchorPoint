@@ -39,6 +39,8 @@ const PERMANENT_BATCH_ERROR_TYPES = new Set<BatchErrorType>([
   BatchErrorType.INSUFFICIENT_BALANCE,
   BatchErrorType.SEQUENCE_CONFLICT,
   BatchErrorType.INVALID_ASSET,
+  // Not a certain failure, but retrying would re-sign and could pay twice.
+  BatchErrorType.OUTCOME_UNKNOWN,
 ]);
 
 /** Horizon result codes that indicate a deterministic rejection. */

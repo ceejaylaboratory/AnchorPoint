@@ -4,6 +4,8 @@ import { TransactionTechnicalDetails, type OnChainDetails } from './TransactionT
 import { useOptionalNetwork } from '../contexts/NetworkContext';
 import { DEFAULT_NETWORK, type NetworkType } from '../lib/stellar/networks';
 import { isTransactionHash, stellarExpertTxUrl, horizonTxUrl } from '../lib/stellar/explorer';
+import BigNumber from 'bignumber.js';
+import { formatFiatAmount } from '../lib/amountFormat';
 
 export type { OnChainDetails };
 
@@ -44,11 +46,10 @@ export const TransactionReceipt: React.FC<TransactionReceiptProps> = ({
   const activeNetwork = useOptionalNetwork()?.network;
   const resolvedNetwork = network ?? activeNetwork ?? DEFAULT_NETWORK;
   const explorerHash = onChain?.hash ?? transaction.reference;
-  const fmtAmount = (n: number) =>
-    n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtAmount = (n: BigNumber.Value) => formatFiatAmount(n, { currency: 'USD' });
 
   const fees = transaction.fees ?? 0;
-  const netAmount = transaction.amount - fees;
+  const netAmount = new BigNumber(transaction.amount).minus(fees);
 
   const handlePrint = () => {
     if (onPrint) {

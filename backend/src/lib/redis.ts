@@ -172,11 +172,12 @@ export const startRedisMonitor = (): RedisMonitor | null => {
   }
 
   const monitorClient = (redis as unknown as RedisClientLike).duplicate() as unknown as Redis;
-  redisMonitor = new RedisMonitor(monitorClient, {
-    sentinelName: getSentinelName(),
-    sentinels: isSentinelEnabled() ? parseSentinels() : undefined,
+  redisMonitor = new RedisMonitor({
+    client: monitorClient,
+    masterName: getSentinelName(),
   });
-  redisMonitor.start();
+  // start() logs its own failure; a missing Sentinel must not crash the process.
+  redisMonitor.start().catch(() => undefined);
   return redisMonitor;
 };
 

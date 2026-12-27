@@ -1,5 +1,6 @@
 import React from 'react';
 import { usePriceHistory } from '../hooks/usePriceHistory';
+import { formatAmount } from '../lib/amountFormat';
 
 export interface PricePoint {
   timestamp: number;
@@ -89,10 +90,10 @@ const PriceChartView: React.FC<PriceChartViewProps> = ({
       </svg>
       <div className="price-chart__stats">
         <span className="price-chart__stat price-chart__stat--high">
-          High: {high.toFixed(6)}
+          High: {formatAmount(high, { minDecimals: 6, maxDecimals: 6 })}
         </span>
         <span className="price-chart__stat price-chart__stat--low">
-          Low: {low.toFixed(6)}
+          Low: {formatAmount(low, { minDecimals: 6, maxDecimals: 6 })}
         </span>
       </div>
     </div>

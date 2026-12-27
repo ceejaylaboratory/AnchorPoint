@@ -6,8 +6,8 @@ jest.mock('../../src/services/relayer.service');
 
 describe('Relayer retry integration test', () => {
   const approvalReq = {
-    userPublicKey: 'GABCD',
-    spenderPublicKey: 'GXYZ',
+    userPublicKey: 'GCM5WPR4DDR24FSAX5LIEM4J7AI3KOWJYANSXEPKYXCSZOTAYXE75AFN',
+    spenderPublicKey: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
     amount: '100',
     nonce: 'nonce123',
     expiry: Math.floor(Date.now() / 1000) + 600,

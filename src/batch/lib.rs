@@ -83,7 +83,8 @@ pub struct BatchResult {
 pub enum BatchError {
     /// The operation cannot be estimated or executed by this contract.
     UnsupportedOperation = 1,
-    /// The batch has no operations or more than `MAX_ESTIMATE_OPS`.
+    /// The batch has no operations or more than `MAX_ESTIMATE_OPS`, or a
+    /// call batch has more than `MAX_BATCH_CALLS` calls.
     InvalidBatchSize = 2,
 }
 
@@ -120,6 +121,11 @@ pub struct BatchEstimate {
 
 /// Maximum number of operations accepted by `estimate_batch`.
 pub const MAX_ESTIMATE_OPS: u32 = 50;
+
+/// Maximum number of calls accepted by `execute_batch` and
+/// `execute_batch_with_retry`, so a single invocation never loops over an
+/// unbounded caller-supplied list.
+pub const MAX_BATCH_CALLS: u32 = 50;
 
 // Static cost model (CPU instructions / memory bytes). These are deliberately
 // conservative upper-bound figures for planning, not metered values.
@@ -219,8 +225,13 @@ impl BatchExecutor {
             .publish((symbol_short!("init"),), admin);
     }
 
+    /// Execute up to `MAX_BATCH_CALLS` calls in order.
+    ///
+    /// # Panics
+    /// * `BatchError::InvalidBatchSize` if `calls` exceeds `MAX_BATCH_CALLS`.
     pub fn execute_batch(env: Env, caller: Address, calls: Vec<Call>) -> Vec<Val> {
         caller.require_auth();
+        Self::check_call_batch_size(&env, calls.len());
 
         let current_nonce: u64 = env
             .storage()
@@ -250,6 +261,9 @@ impl BatchExecutor {
 
     /// Execute calls with retries. If `abort_on_failure` is true, an exhausted
     /// call reverts the full Soroban invocation, including earlier successes.
+    ///
+    /// # Panics
+    /// * `BatchError::InvalidBatchSize` if `calls` exceeds `MAX_BATCH_CALLS`.
     pub fn execute_batch_with_retry(
         env: Env,
         caller: Address,
@@ -257,6 +271,7 @@ impl BatchExecutor {
         abort_on_failure: bool,
     ) -> BatchResult {
         caller.require_auth();
+        Self::check_call_batch_size(&env, calls.len());
 
         let current_nonce: u64 = env
             .storage()
@@ -396,6 +411,12 @@ impl BatchExecutor {
 }
 
 impl BatchExecutor {
+    fn check_call_batch_size(env: &Env, len: u32) {
+        if len > MAX_BATCH_CALLS {
+            panic_with_error!(env, BatchError::InvalidBatchSize);
+        }
+    }
+
     fn check_call_supported(env: &Env, self_address: &Address, call: &Call) {
         // Re-entrant batches are not supported by the executor.
         if call.contract == *self_address {

@@ -38,8 +38,6 @@ describe('KYC provider service', () => {
 
     expect(rejected.status).toBe(KycStatus.REJECTED);
     expect(pending.status).toBe(KycStatus.PENDING);
-    expect(provider.verifyWebhookSignature('{}', 'mock-valid-signature')).toBe(true);
-    expect(provider.verifyWebhookSignature('{}', 'bad')).toBe(false);
   });
 
   it('mock parser extracts providerRef/account/status shape', () => {

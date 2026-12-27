@@ -1,7 +1,6 @@
 import cron, { ScheduledTask } from 'node-cron';
 import { uploadStore } from '../services/upload-store.service';
-import { storageProvider } from '../services/storage-provider.service';
-import { isSafeStorageKey } from '../services/storage-key.service';
+import { isSafeStorageKey, storageProvider } from '../services/storage-provider.service';
 import prisma from '../lib/prisma';
 import { pingHeartbeat } from '../lib/heartbeat';
 import logger from '../utils/logger';

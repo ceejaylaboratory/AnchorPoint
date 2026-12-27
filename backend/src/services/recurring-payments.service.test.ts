@@ -765,6 +765,7 @@ describe('RecurringPaymentsService', () => {
       ['rate limit (429)', withResponse(429)],
       ['tx_insufficient_fee', withResponse(400, { transaction: 'tx_insufficient_fee' })],
       ['batch NETWORK_ERROR', new BatchPaymentError(BatchErrorType.NETWORK_ERROR, 'network down')],
+      ['batch ACCOUNT_BUSY', new BatchPaymentError(BatchErrorType.ACCOUNT_BUSY, 'lock timeout')],
       ['unrecognised error', new Error('something unexpected')],
     ])('classifies %s as TRANSIENT', (_label, error) => {
       expect(classifyRecurringPaymentError(error)).toBe('TRANSIENT');
@@ -778,6 +779,7 @@ describe('RecurringPaymentsService', () => {
       ['Horizon 400 without result codes', withResponse(400)],
       ['batch INSUFFICIENT_BALANCE', new BatchPaymentError(BatchErrorType.INSUFFICIENT_BALANCE, 'low balance')],
       ['batch SEQUENCE_CONFLICT', new BatchPaymentError(BatchErrorType.SEQUENCE_CONFLICT, 'bad seq')],
+      ['batch OUTCOME_UNKNOWN', new BatchPaymentError(BatchErrorType.OUTCOME_UNKNOWN, 'maybe applied')],
       ['batch INVALID_ADDRESS', new BatchPaymentError(BatchErrorType.INVALID_ADDRESS, 'bad destination')],
       ['missing configuration', new RecurringPaymentError('INVALID_CONFIG', 'secret not configured')],
     ])('classifies %s as PERMANENT', (_label, error) => {

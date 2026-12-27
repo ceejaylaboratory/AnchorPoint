@@ -8,45 +8,54 @@ demo/node_modules/
 dist/
 build/
 dashboard/dist/
+backend/dist/
 
-# Environment files
+# Environment files & secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 dashboard/.env
 dashboard/.env.*
+backend/.env
+backend/.env.*
 
-# IDE
+# IDE & OS
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Test
+# Tests, coverage & logs
 coverage/
 .nyc_output/
+tests/
+*.log
 
-# Git
+# Git & CI
 .git/
+.github/
+.husky/
+.kiro/
+.kilo/
+.freebuff/
 
 # Documentation
 *.md
 !README.md
+docs/
 
-# Other workspaces
-backend/
-demo/
+# Non-container workspaces & infra
+demo/*
+!demo/package.json
 src/
 contracts/
 infra/
-tools/
-docs/
-.github/
-.kiro/
+deploy/
+scripts/
+tools/*
+!tools/validate-env.js
 AETHER_SOLUTIONS/
 
 # Root dev artifacts
@@ -59,8 +68,9 @@ requests_check.txt
 open_prs.json
 mutants.toml
 prometheus.yml
+alertmanager.yml
+alerts.yml
 
-# Docker
+# Docker compose & ignore metadata
 docker-compose*.yml
-Dockerfile
 .dockerignore

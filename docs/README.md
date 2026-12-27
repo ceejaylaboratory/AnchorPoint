@@ -10,6 +10,9 @@ This directory contains operational, security, deployment, and quality documenta
 
 ## Files
 
+- [`CONTRACT_EMERGENCY_PAUSE_RUNBOOK.md`](./CONTRACT_EMERGENCY_PAUSE_RUNBOOK.md) documents emergency pause, monitoring, escalation, and recovery procedures for Soroban contracts.
+- [`RELEASING.md`](./RELEASING.md) documents semantic versioning, changelog automation, release permissions, and the maintainer checklist.
+- [`ENVIRONMENT_MATRIX.md`](./ENVIRONMENT_MATRIX.md) is the generated environment configuration matrix covering backend, dashboard, contracts/deployment, and Docker Compose variables for development, staging, and production, including `.env.example` parity checks.
 - [`PRODUCTION_READINESS.md`](./PRODUCTION_READINESS.md) contains the production launch checklist, environment contract, security gates, monitoring setup, and incident response procedures.
 - [`PRODUCTION_DEPLOYMENT_RUNBOOK.md`](./PRODUCTION_DEPLOYMENT_RUNBOOK.md) provides the step-by-step production deployment and rollback guide, including prerequisites, migrations, health checks, smoke tests, and Docker/Kubernetes/Terraform notes.
 - [`SLO.md`](./SLO.md) defines production service level objectives (availability, latency, transaction success, queue lag) and maps alerts to those SLOs.
@@ -20,6 +23,7 @@ This directory contains operational, security, deployment, and quality documenta
 - [`HORIZON_RPC_FAILOVER.md`](./HORIZON_RPC_FAILOVER.md) documents Horizon/Soroban endpoint health tracking, standby routing and failover metrics.
 - [`SSE_WEBSOCKET_CLEANUP.md`](./SSE_WEBSOCKET_CLEANUP.md) documents SSE/Socket.IO disconnect cleanup and connection gauges.
 - [`DATABASE_POOL_RECOVERY.md`](./DATABASE_POOL_RECOVERY.md) documents Prisma keepalive settings, health probes, and automatic reconnects.
+- [`storage-ttl.md`](./storage-ttl.md) documents the contract storage TTL policy, which entries are extended where, and operational guidance.
 
 ## Key Management
 

@@ -7,8 +7,31 @@ on:
       - "Cargo.lock"
       - "src/**"
       - "contracts/**"
+      - ".github/workflows/rust.yml"
 
 jobs:
+  contracts-tests:
+    name: Soroban contract tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache contract dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: contracts
+          cache-on-failure: true
+
+      - name: Test all Soroban contract crates
+        run: cargo test --workspace
+
   rust-checks:
     name: Clippy and tests
     runs-on: ubuntu-latest
@@ -17,9 +40,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: clippy
+          targets: wasm32v1-none
 
       # Caches ~/.cargo/registry, ~/.cargo/git and both workspaces' target/
       # dirs. The key hashes every Cargo.toml/Cargo.lock and the toolchain, so
@@ -36,7 +60,7 @@ jobs:
         run: cargo clippy -p anchorpoint-utils -p anchorpoint-security-registry -p event-hub --all-targets --all-features -- -D warnings
 
       - name: Build (wasm32)
-        run: cargo build --target wasm32v1-none --release
+        run: cargo build --workspace --target wasm32v1-none --release
 
       - name: Install binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
@@ -46,11 +70,15 @@ jobs:
           chmod +x tools/optimize-wasm.sh
           ./tools/optimize-wasm.sh target/wasm32v1-none/release
 
-      - uses: taiki-e/install-action@v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit@0.21.0
 
-      - name: Install Scout system dependencies
+      - name: Verify cargo-audit installation
+        run: cargo audit --version
+
+      - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
 
       - name: Audit Rust dependencies (cargo-audit)
@@ -85,7 +113,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.94.0
 
       # Caches ~/.cargo/registry, ~/.cargo/git and both workspaces' target/
       # dirs. The key hashes every Cargo.toml/Cargo.lock and the toolchain, so
@@ -98,9 +126,13 @@ jobs:
             contracts -> target
           cache-on-failure: true
 
-      - uses: taiki-e/install-action@v2
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants
+
+      - name: Verify cargo-mutants installation
+        run: cargo mutants --version
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
@@ -123,15 +155,19 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@8fb61af69707f5f85ec8c197f40cb6180e027d91 # 1.94.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: contracts
 
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants
+
+      - name: Verify cargo-mutants installation
+        run: cargo mutants --version
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config gcc
