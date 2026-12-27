@@ -16,6 +16,7 @@ AnchorPoint is a premium, developer-first dashboard template designed for Stella
 
 ## Security
 
+- [Contract Threat Model](docs/contract-threat-model.md) — assets, actors, trust boundaries and attacks for the Soroban contracts, mitigations for the high-risk ones, and the review checklist used in contract PRs.
 - [Contract Deployment, Upgrade and Admin Runbook](docs/CONTRACT_DEPLOYMENT_RUNBOOK.md) — building, testing, deploying, initializing, upgrading and rolling back the Soroban contracts, with network config, admin keys and multisig.
 - [Contract Error Registry](docs/CONTRACT_ERRORS.md) — every contract's error codes and the rules for adding new ones.
 - [Token Interface Compatibility](docs/TOKEN_INTERFACE.md) — how `sep41-token` and `xlm_wrapper` compare with SEP-41, and their non-standard behavior.
