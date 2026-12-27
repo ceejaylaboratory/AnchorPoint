@@ -35,7 +35,6 @@ jest.mock('../../services/kyc-provider.service', () => ({
   kycProvider: {
     providerName: 'mock',
     submitCustomer: jest.fn().mockResolvedValue({ status: 'PENDING', providerRef: 'ref-1' }),
-    verifyWebhookSignature: jest.fn().mockReturnValue(true),
     parseWebhook: jest.fn(),
   },
 }));
@@ -66,7 +65,7 @@ describe('SEP-12 Zod validation', () => {
       const res = await request(app).get('/sep12/customer');
 
       expect(res.status).toBe(400);
-      expect(res.body.status).toBe('error');
+      expect(res.body.code).toBe('VALIDATION_ERROR');
       expect(res.body.message).toBe('Validation failed');
       expect(res.body.details).toEqual(
         expect.arrayContaining([
@@ -99,7 +98,7 @@ describe('SEP-12 Zod validation', () => {
         .send({ first_name: 'Ada' });
 
       expect(res.status).toBe(400);
-      expect(res.body.status).toBe('error');
+      expect(res.body.code).toBe('VALIDATION_ERROR');
       expect(res.body.message).toBe('Validation failed');
     });
 
@@ -132,16 +131,16 @@ describe('SEP-12 Zod validation', () => {
       const res = await request(app).delete('/sep12/customer/not-valid');
 
       expect(res.status).toBe(400);
-      expect(res.body.status).toBe('error');
+      expect(res.body.code).toBe('VALIDATION_ERROR');
       expect(res.body.message).toBe('Validation failed');
     });
 
-    it('passes validation for a valid account param', async () => {
+    it('passes validation and answers 404 for an account without a customer', async () => {
       (prisma.user.findUnique as jest.Mock).mockResolvedValue(null);
 
       const res = await request(app).delete(`/sep12/customer/${VALID_ACCOUNT}`);
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
     });
   });
 });

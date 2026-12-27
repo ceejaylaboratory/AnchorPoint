@@ -134,6 +134,10 @@ export enum BatchErrorType {
   INSUFFICIENT_BALANCE = 'INSUFFICIENT_BALANCE',
   /** Sequence number conflict */
   SEQUENCE_CONFLICT = 'SEQUENCE_CONFLICT',
+  /** Another submission holds the source account, or Redis is down; nothing was submitted */
+  ACCOUNT_BUSY = 'ACCOUNT_BUSY',
+  /** The transaction may have been applied; reconcile by hash, do not pay again */
+  OUTCOME_UNKNOWN = 'OUTCOME_UNKNOWN',
   /** Network error */
   NETWORK_ERROR = 'NETWORK_ERROR',
   /** Transaction failed */

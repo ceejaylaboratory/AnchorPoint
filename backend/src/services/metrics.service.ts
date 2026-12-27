@@ -35,12 +35,18 @@ export class MetricsService {
   private sepTransactionCompletionDuration: Histogram<string>;
   private rateLimitHitsTotal: Counter<string>;
   private authFailuresTotal: Counter<string>;
-  private abuseHttpRequestsTotal: Counter<string>;
   private webhookRejectsTotal: Counter<string>;
   private queueLagSeconds: Gauge<string>;
   private queueLagObservations: Histogram<string>;
   private sloAvailabilityRatio: Gauge<string>;
   private sloTransactionSuccessRatio: Gauge<string>;
+  private contractPauseTransitionsTotal: Counter<string>;
+  private contractPaused: Gauge<string>;
+  private stellarSequenceConflictsTotal: Counter<string>;
+  private stellarSubmissionRetriesTotal: Counter<string>;
+  private stellarSubmissionUnknownTotal: Counter<string>;
+  private stellarAccountLockTotal: Counter<string>;
+  private stellarAccountLockWaitSeconds: Histogram<string>;
 
   constructor() {
     this.registry = new promClient.Registry();
@@ -68,7 +74,7 @@ export class MetricsService {
     this.httpRequestsTotal = new promClient.Counter({
       name: 'http_requests_total',
       help: 'Total number of HTTP requests by status code (SLO-1 API availability: 5xx vs total)',
-      labelNames: ['method', 'path', 'status_code'] as const,
+      labelNames: ['method', 'path', 'status_code', 'status_class'] as const,
       registers: [this.registry],
     });
 
@@ -240,6 +246,40 @@ export class MetricsService {
       registers: [this.registry],
     });
 
+    // Per-account Stellar submission serialization. Deliberately not labelled
+    // by account to keep cardinality bounded; accounts are in the logs.
+    this.stellarSequenceConflictsTotal = new promClient.Counter({
+      name: 'stellar_sequence_conflicts_total',
+      help: 'Total number of Stellar submissions rejected with tx_bad_seq, by flow',
+      labelNames: ['flow'] as const,
+      registers: [this.registry],
+    });
+    this.stellarSubmissionRetriesTotal = new promClient.Counter({
+      name: 'stellar_submission_retries_total',
+      help: 'Total number of Stellar submission retries, by flow and reason',
+      labelNames: ['flow', 'reason'] as const,
+      registers: [this.registry],
+    });
+    this.stellarSubmissionUnknownTotal = new promClient.Counter({
+      name: 'stellar_submission_unknown_total',
+      help: 'Total number of Stellar submissions whose outcome could not be established, by flow',
+      labelNames: ['flow'] as const,
+      registers: [this.registry],
+    });
+    this.stellarAccountLockTotal = new promClient.Counter({
+      name: 'stellar_account_lock_total',
+      help: 'Per-account submission lock outcomes (acquired, timeout, unavailable, lost)',
+      labelNames: ['outcome'] as const,
+      registers: [this.registry],
+    });
+    this.stellarAccountLockWaitSeconds = new promClient.Histogram({
+      name: 'stellar_account_lock_wait_seconds',
+      help: 'Time spent waiting for the per-account submission lock in seconds',
+      labelNames: ['outcome'] as const,
+      buckets: [0.01, 0.1, 0.5, 1, 5, 10, 30, 60],
+      registers: [this.registry],
+    });
+
     // #1677: Redis Sentinel failover events (e.g. +switch-master, +reboot, +sdown)
     this.redisFailoverEventsTotal = new promClient.Counter({
       name: 'redis_failover_events_total',
@@ -320,17 +360,13 @@ export class MetricsService {
       registers: [this.registry],
     });
 
-    this.abuseHttpRequestsTotal = new promClient.Counter({
-      name: 'http_requests_total',
-      help: 'Total number of HTTP requests by method, route, and status class',
-      labelNames: ['method', 'route', 'status_class'] as const,
-      registers: [this.registry],
-    });
-
     this.webhookRejectsTotal = new promClient.Counter({
       name: 'webhook_rejects_total',
       help: 'Total number of rejected webhook deliveries by reason',
       labelNames: ['reason'] as const,
+      registers: [this.registry],
+    });
+
     // SLO: Queue lag (SLO-5) — age of the oldest pending job in each queue.
     this.queueLagSeconds = new promClient.Gauge({
       name: 'queue_lag_seconds',
@@ -363,6 +399,29 @@ export class MetricsService {
       labelNames: ['sep', 'asset_code', 'window'] as const,
       registers: [this.registry],
     });
+
+    this.contractPauseTransitionsTotal = new promClient.Counter({
+      name: 'anchorpoint_contract_pause_transitions_total',
+      help: 'Indexed Soroban contract pause state transitions',
+      labelNames: ['contract_id', 'action'] as const,
+      registers: [this.registry],
+    });
+
+    this.contractPaused = new promClient.Gauge({
+      name: 'anchorpoint_contract_paused',
+      help: 'Last pause state observed by the Soroban event indexer (1 paused, 0 unpaused)',
+      labelNames: ['contract_id'] as const,
+      registers: [this.registry],
+    });
+  }
+
+  /**
+   * Record an indexed Soroban contract pause-state transition.
+   */
+  recordContractPauseTransition(contractId: string, paused: boolean): void {
+    const action = paused ? 'paused' : 'unpaused';
+    this.contractPauseTransitionsTotal.inc({ contract_id: contractId, action });
+    this.contractPaused.set({ contract_id: contractId }, paused ? 1 : 0);
   }
 
   /**
@@ -428,6 +487,28 @@ export class MetricsService {
     this.batchPaymentOperationsTotal.inc({ batch_id: batchId, asset_code: assetCode, status });
   }
 
+  incrementStellarSequenceConflict(flow: string): void {
+    this.stellarSequenceConflictsTotal.inc({ flow });
+  }
+
+  incrementStellarSubmissionRetry(flow: string, reason: string): void {
+    this.stellarSubmissionRetriesTotal.inc({ flow, reason });
+  }
+
+  incrementStellarSubmissionUnknown(flow: string): void {
+    this.stellarSubmissionUnknownTotal.inc({ flow });
+  }
+
+  observeStellarAccountLock(
+    outcome: 'acquired' | 'timeout' | 'unavailable' | 'lost',
+    waitSeconds?: number
+  ): void {
+    this.stellarAccountLockTotal.inc({ outcome });
+    if (waitSeconds !== undefined) {
+      this.stellarAccountLockWaitSeconds.observe({ outcome }, waitSeconds);
+    }
+  }
+
   /**
    * #1677: Record a Redis Sentinel failover event.
    */
@@ -464,13 +545,6 @@ export class MetricsService {
   }
 
   /**
-   * #1839: Record an HTTP request by method, route, and status class (e.g. '2xx', '4xx', '5xx').
-   */
-  incrementHttpRequestStatusClass(method: string, route: string, statusClass: string): void {
-    this.abuseHttpRequestsTotal.inc({ method, route, status_class: statusClass });
-  }
-
-  /**
    * #1839: Record a rejected webhook delivery by reason.
    */
   incrementWebhookReject(reason: string): void {
@@ -485,7 +559,12 @@ export class MetricsService {
     path: string,
     statusCode: number
   ): void {
-    this.httpRequestsTotal.inc({ method, path, status_code: statusCode });
+    this.httpRequestsTotal.inc({
+      method,
+      path,
+      status_code: statusCode,
+      status_class: `${Math.floor(statusCode / 100)}xx`,
+    });
     if (statusCode >= 400) {
       this.incrementError(statusCode >= 500 ? 'http_5xx' : 'http_4xx', path);
     }

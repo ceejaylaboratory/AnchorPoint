@@ -181,6 +181,8 @@ const AppShell = () => {
   const [sessionLocked, setSessionLocked] = useState(false);
   // The view to restore once the user unlocks after an inactivity lock.
   const lockedTabRef = useRef<string | null>(null);
+  // The view to restore after a token re-authentication round-trip.
+  const reauthReturnTabRef = useRef<string | null>(null);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
 
@@ -334,6 +336,16 @@ const AppShell = () => {
     [t],
   );
 
+  const handleReauthStart = useCallback(() => {
+    reauthReturnTabRef.current = activeTabRef.current;
+  }, []);
+
+  const handleReauthenticated = useCallback(() => {
+    const returnTab = reauthReturnTabRef.current;
+    reauthReturnTabRef.current = null;
+    if (returnTab) setActiveTab(returnTab);
+  }, []);
+
   const handleConnectWallet = async (walletId: string) => {
     setWalletStatus('connecting');
     setWalletError('');
@@ -429,7 +441,12 @@ const AppShell = () => {
         </div>
       </WalletModal>
 
-      <SessionTimeoutModal />
+      <SessionTimeoutModal
+        walletId={selectedWalletId}
+        publicKey={wallet?.publicKey}
+        onReauthStart={handleReauthStart}
+        onReauthenticated={handleReauthenticated}
+      />
 
       <InactivityWarningModal
         isOpen={inactivity.isWarning && wallet !== null}

@@ -1,6 +1,11 @@
 @import "tailwindcss";
 @config "../tailwind.config.js";
 
+/* Responsive safeguards */
+html, body, #root { max-width: 100%; overflow-x: hidden; }
+img, video, canvas, svg { max-width: 100%; height: auto; }
+
+
 /* Dark is the default palette; [data-theme="light"] overrides it wholesale. */
 :root {
   --primary: #3b82f6;

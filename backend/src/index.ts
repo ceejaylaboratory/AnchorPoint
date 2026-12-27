@@ -26,7 +26,9 @@ import multisigRouter from './api/routes/multisig.route';
 import sep31Router from './api/routes/sep31.route';
 
 import authRouter from './api/routes/auth.route';
-import { errorHandler } from './api/middleware/error-handler.middleware';
+import { errorHandler, notFoundHandler } from './api/middleware/error-handler.middleware';
+import { requestContextMiddleware } from './api/middleware/request-context.middleware';
+import { apiVersionMiddleware, legacyApiDeprecationMiddleware } from './api/middleware/api-version.middleware';
 import { metricsMiddleware, connectionTracker } from './api/middleware/metrics.middleware';
 import { securityHeadersMiddleware } from './api/middleware/security-headers.middleware';
 import { sanitizeRequestMiddleware } from './api/middleware/sanitize.middleware';
@@ -62,7 +64,6 @@ import contractQueueService from './services/contract-queue.service';
 import { checkMigrationsOnStartup } from './services/migration-check.service';
 import { notifyServerStarted } from './services/startup-notify.service';
 import * as Sentry from '@sentry/node';
-import { httpRequestsTotal } from './utils/metrics';
 
 // Prefer IPv4 for DNS resolution. Docker's embedded DNS can stall on AAAA lookups
 // for container hostnames (stellar-core, soroban-rpc), causing ETIMEDOUT/ENOTFOUND
@@ -95,7 +96,7 @@ function withDnsRetry<T extends http.Agent>(agent: T, maxRetries = 3): T {
     }
 
     let attempt = 0;
-    const attemptConnection = (): void => {
+    const attemptConnection = (): ReturnType<typeof originalCreateConnection> => {
       attempt += 1;
       const socket = originalCreateConnection(options as never, ((err: Error | null, ...rest: unknown[]) => {
         const code = (err as NodeJS.ErrnoException | null)?.code;
@@ -259,7 +260,7 @@ function scrubSentryEvent(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
     event.extra = scrubValue(event.extra) as Record<string, unknown>;
   }
   if (event.contexts) {
-    event.contexts = scrubValue(event.contexts) as Record<string, unknown>;
+    event.contexts = scrubValue(event.contexts) as Sentry.ErrorEvent['contexts'];
   }
   if (event.breadcrumbs) {
     event.breadcrumbs = event.breadcrumbs.map((breadcrumb) => ({
@@ -307,6 +308,8 @@ const dockerHttpsAgent = withDnsRetry(new http.Agent({ keepAlive: true }));
 app.set('dockerHttpAgent', dockerHttpAgent);
 app.set('dockerHttpsAgent', dockerHttpsAgent);
 app.disable('x-powered-by');
+// First, so every response carries a request id and every error the shared shape.
+app.use(requestContextMiddleware);
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -325,40 +328,14 @@ app.use(
 );
 app.use(securityHeadersMiddleware);
 app.use(tracingMiddleware);
-app.use((req: Request, res: Response, next) => {
-  res.on('finish', () => {
-    const routePath = (req.route?.path as string | undefined) || req.baseUrl || req.path || 'unknown';
-    const statusClass = `${Math.floor(res.statusCode / 100)}xx`;
-    httpRequestsTotal.inc({
-      method: req.method,
-      route: routePath,
-      status_class: statusClass,
-    });
-  });
-  next();
-});
 const PORT = config.PORT;
 
-const configuredOrigins = process.env.ALLOWED_ORIGINS || process.env.PRODUCTION_CORS_ORIGINS || '';
-const allowedOrigins = configuredOrigins
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter((origin) => origin.length > 0);
-
-if (process.env.NODE_ENV === 'production' && allowedOrigins.length === 0) {
-  throw new Error('ALLOWED_ORIGINS (or PRODUCTION_CORS_ORIGINS) must be configured in production.');
-}
-
-const fallbackLocalOrigins = ['http://localhost:3000', 'http://127.0.0.1:3000'];
-const effectiveAllowedOrigins = allowedOrigins.length > 0 ? allowedOrigins : fallbackLocalOrigins;
+import { isOriginAllowed, resolveAllowedOrigins } from './config/cors';
+const effectiveAllowedOrigins = resolveAllowedOrigins();
 
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    if (effectiveAllowedOrigins.includes(origin)) {
+    if (isOriginAllowed(origin, effectiveAllowedOrigins)) {
       return callback(null, true);
     }
 
@@ -368,17 +345,19 @@ const corsOptions = {
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['X-Request-Id'],
   optionsSuccessStatus: 200,
 };
 app.use(cors(corsOptions));
 app.use(
   express.json({
+    limit: '100kb',
     verify: (req: Request & { rawBody?: string }, _res: Response, buf: Buffer) => {
       req.rawBody = buf.toString('utf8');
     },
   }),
 );
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(sanitizationMiddleware());
 app.use(sanitizeRequestMiddleware);
 
@@ -705,6 +684,28 @@ app.get('/api-docs.json', (req: Request, res: Response) => {
 app.use(connectionTracker);
 app.use(metricsMiddleware);
 
+// Versioned API routes (/api/v1/* and /v1/*)
+const v1ApiRouter = express.Router();
+v1ApiRouter.use(apiVersionMiddleware);
+v1ApiRouter.use('/transactions', transactionsRouter);
+v1ApiRouter.use('/admin', adminRouter);
+v1ApiRouter.use('/config', configRouter);
+v1ApiRouter.use('/reports', feeReportRouter);
+v1ApiRouter.use('/events', eventRouter);
+v1ApiRouter.use('/notifications', notificationsRouter);
+v1ApiRouter.use('/multisig', multisigRouter);
+v1ApiRouter.use('/relayer', relayerRouter);
+v1ApiRouter.use('/recurring-payments', recurringPaymentsRouter);
+v1ApiRouter.use('/queue-dashboard', queueDashboardRouter);
+app.use('/api/v1', v1ApiRouter);
+app.use('/v1', v1ApiRouter);
+
+// Backward-compatible unversioned aliases with Deprecation & Sunset headers
+app.use('/api', (req, res, next) => {
+  if (req.path === '/v1' || req.path.startsWith('/v1/')) return next();
+  return legacyApiDeprecationMiddleware(req, res, next);
+});
+
 app.use('/api/transactions', transactionsRouter);
 app.use('/api/admin', adminRouter);
 app.use('/admin', adminRouter);
@@ -750,6 +751,9 @@ app.use('/api/recurring-payments', recurringPaymentsRouter);
 
 // BullMQ queue monitoring dashboard (#362) — admin-only in production
 app.use('/api/queue-dashboard', queueDashboardRouter);
+
+// Unmatched routes answer with the same error shape as everything else.
+app.use(notFoundHandler);
 
 // Sentry error handler must be registered before the custom error handler.
 if (SENTRY_ENABLED) {

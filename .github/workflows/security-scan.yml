@@ -21,13 +21,11 @@ permissions:
 
 jobs:
   secretlint:
-    name: secretlint (changed files)
+    name: secretlint (working tree)
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -71,7 +69,7 @@ jobs:
           echo "Changed files to scan: $count"
 
       # Same secretlint version and config as the pre-commit hook and `npm run lint:secrets`.
-      - name: Run secretlint
+      - name: Run secretlint on changed files
         if: steps.changed.outputs.count != '0'
         run: |
           xargs -0 npx --yes \
@@ -82,9 +80,13 @@ jobs:
             --secretlintignore .secretlintignore \
             --no-color < "$RUNNER_TEMP/changed-files-existing.nul"
 
+      - name: Run secretlint on full working tree
+        run: npm run lint:secrets -- --no-color
+
   trufflehog:
-    name: trufflehog (commit history)
+    name: trufflehog (incoming commit history)
     runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
 
     steps:
       - uses: actions/checkout@v4

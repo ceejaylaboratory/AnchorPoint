@@ -4,6 +4,7 @@ import { verifyToken } from '../services/auth.service';
 import prisma from './prisma';
 import logger from '../utils/logger';
 import { metricsService } from '../services/metrics.service';
+import { isOriginAllowed, resolveAllowedOrigins } from '../config/cors';
 
 let io: SocketServer | null = null;
 
@@ -37,8 +38,15 @@ export async function socketAuthMiddleware(socket: any, next: (err?: any) => voi
 }
 
 export function initSocket(httpServer: HttpServer): SocketServer {
+  const allowedOrigins = resolveAllowedOrigins();
   io = new SocketServer(httpServer, {
-    cors: { origin: '*', methods: ['GET', 'POST'] },
+    cors: {
+      origin: (origin, callback) => {
+        callback(null, isOriginAllowed(origin, allowedOrigins));
+      },
+      methods: ['GET', 'POST'],
+      credentials: true,
+    },
   });
 
   io.use(socketAuthMiddleware);

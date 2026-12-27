@@ -13,6 +13,7 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import Tooltip from './Tooltip';
+import { formatAmount } from '../lib/amountFormat';
 
 export interface SwapAsset {
   code: string;
@@ -115,16 +116,16 @@ export const SwapCalculator: React.FC<SwapCalculatorProps> = ({
       const rate = srcRate / dstRate;
       const destAmount = numAmount * rate;
       const feePercent = numAmount > 1000 ? 0.001 : 0.003;
-      const fee = (numAmount * feePercent).toFixed(4);
+      const fee = formatAmount(numAmount * feePercent, { minDecimals: 4, maxDecimals: 4 });
       const now = Math.floor(Date.now() / 1000);
 
       return {
         id: `mock-quote-${Date.now()}`,
         sourceAsset: source,
         destinationAsset: dest,
-        sourceAmount: numAmount.toFixed(2),
-        destinationAmount: destAmount.toFixed(4),
-        price: rate.toFixed(6),
+        sourceAmount: formatAmount(numAmount, { minDecimals: 2, maxDecimals: 2 }),
+        destinationAmount: formatAmount(destAmount, { minDecimals: 4, maxDecimals: 4 }),
+        price: formatAmount(rate, { minDecimals: 6, maxDecimals: 6 }),
         fee,
         expirationTime: now + defaultValiditySeconds,
         totalValiditySeconds: defaultValiditySeconds,
@@ -194,9 +195,9 @@ export const SwapCalculator: React.FC<SwapCalculatorProps> = ({
                 sourceAsset: data.source_asset || source,
                 destinationAsset: data.destination_asset || dest,
                 sourceAmount: data.source_amount || cleanAmount,
-                destinationAmount: data.destination_amount || (data.buy_assets?.[0]?.price ? (numAmount * parseFloat(data.buy_assets[0].price)).toFixed(4) : (numAmount).toFixed(4)),
+                destinationAmount: data.destination_amount || (data.buy_assets?.[0]?.price ? formatAmount(numAmount * parseFloat(data.buy_assets[0].price), { minDecimals: 4, maxDecimals: 4 }) : formatAmount(numAmount, { minDecimals: 4, maxDecimals: 4 })),
                 price: data.price || data.buy_assets?.[0]?.price || '1.000000',
-                fee: data.fee || (numAmount * 0.003).toFixed(4),
+                fee: data.fee || formatAmount(numAmount * 0.003, { minDecimals: 4, maxDecimals: 4 }),
                 expirationTime: expTime,
                 totalValiditySeconds: validity,
                 confidence: data.confidence ?? 0.99,
@@ -222,7 +223,7 @@ export const SwapCalculator: React.FC<SwapCalculatorProps> = ({
                   sourceAmount: data.source_amount || cleanAmount,
                   destinationAmount: data.destination_amount,
                   price: data.price,
-                  fee: data.fee || (numAmount * 0.003).toFixed(4),
+                  fee: data.fee || formatAmount(numAmount * 0.003, { minDecimals: 4, maxDecimals: 4 }),
                   expirationTime: expTime,
                   totalValiditySeconds: Math.max(1, expTime - nowSec),
                   confidence: data.confidence ?? 0.99,
@@ -351,8 +352,8 @@ export const SwapCalculator: React.FC<SwapCalculatorProps> = ({
   // Indicative bid/ask around the live mid price (±5 bps each side).
   const midPrice = quote ? parseFloat(quote.price) : NaN;
   const hasMidPrice = Number.isFinite(midPrice) && midPrice > 0;
-  const bidPrice = hasMidPrice ? (midPrice * 0.9995).toFixed(6) : null;
-  const askPrice = hasMidPrice ? (midPrice * 1.0005).toFixed(6) : null;
+  const bidPrice = hasMidPrice ? formatAmount(midPrice * 0.9995, { minDecimals: 6, maxDecimals: 6 }) : null;
+  const askPrice = hasMidPrice ? formatAmount(midPrice * 1.0005, { minDecimals: 6, maxDecimals: 6 }) : null;
 
   const currentSellAssetObj = assets.find((a) => a.code === sellAsset) || assets[0];
   const currentBuyAssetObj = assets.find((a) => a.code === buyAsset) || assets[1];

@@ -102,7 +102,7 @@ describe('GET /auth challenge generation', () => {
 });
 
 describe('JWT refresh token rotation routes (POST /sep10/auth & POST /auth/refresh)', () => {
-  const TEST_SIGNER = 'GSIGNER1XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
+  const TEST_SIGNER = 'GCM5WPR4DDR24FSAX5LIEM4J7AI3KOWJYANSXEPKYXCSZOTAYXE75AFN';
 
   const createRotationApp = () => {
     const app = express();
