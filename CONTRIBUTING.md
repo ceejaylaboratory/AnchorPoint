@@ -316,6 +316,33 @@ cargo test               # Run all contract tests
    ```
 3. Open http://localhost:5173 in your browser.
 
+### Rust CI local equivalents
+
+The Rust CI workflow runs a specific set of package checks. To reproduce them locally from the repository root:
+
+```bash
+# Toolchain target and CI tools (installed automatically in CI)
+rustup target add wasm32v1-none
+cargo install cargo-audit --locked
+cargo install cargo-mutants --locked
+
+# Clippy and package tests
+cargo clippy -p anchorpoint-utils -p anchorpoint-security-registry -p event-hub --all-targets --all-features -- -D warnings
+cargo test -p sep41-token
+cargo test -p upgradeable
+cargo test -p soroban-gas-benchmarks benchmark_ -- --nocapture
+cargo test -p anchorpoint-utils -p anchorpoint-security-registry -p event-hub --all-features
+
+# Dependency audit
+cargo audit
+
+# WASM build, optimization and 64 KiB size gate
+cargo build --workspace --target wasm32v1-none --release
+./tools/optimize-wasm.sh target/wasm32v1-none/release
+```
+
+Mutation testing commands are listed in the section below.
+
 ### Mutation Testing
 
 Mutation testing (via [`cargo-mutants`](https://mutants.rs/)) measures how well the

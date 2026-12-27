@@ -66,6 +66,8 @@ mutants.out/
 mutants.out.old/
 test_snapshots/
 **/test_snapshots/
+__snapshots__/
+*.snap
 
 # Dev-only scripts and scratch data
 create_issues.js
