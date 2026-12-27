@@ -170,7 +170,11 @@ impl FlashLoanProvider {
         }
     }
 
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the emergency circuit-breaker registry consulted by
+    /// [`FlashLoanProvider::check_not_paused`]. Admin-only: the registry decides
+    /// whether lending is halted, so an unauthenticated setter could install one
+    /// that never trips and disable the breaker.
+    pub fn set_security_registry(env: Env, caller: Address, registry: Address) {
         if env
             .storage()
             .instance()
@@ -178,9 +182,14 @@ impl FlashLoanProvider {
         {
             panic!("already set");
         }
-        if let Some(admin) = env.storage().instance().get::<_, Address>(&DataKey::Admin) {
-            admin.require_auth();
-        }
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin not set");
+        caller.require_auth();
+        assert!(caller == admin, "only admin can set security registry");
+
         env.storage()
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
@@ -189,7 +198,7 @@ impl FlashLoanProvider {
             .instance()
             .set(&DataKey::SecurityRegistry, &registry);
         env.events()
-            .publish((symbol_short!("sec_reg"),), registry);
+            .publish((symbol_short!("sec_reg"),), (admin, registry));
     }
 
     /// Set the fee basis points for flash loans.
@@ -221,6 +230,10 @@ impl FlashLoanProvider {
             .get(&DataKey::Admin)
             .expect("admin not set");
         admin.require_auth();
+        assert!(
+            address != env.current_contract_address(),
+            "invalid fee recipient"
+        );
         env.storage().instance().set(&DataKey::RewardPool, &address);
         env.events()
             .publish((symbol_short!("reward"),), address);
@@ -230,8 +243,8 @@ impl FlashLoanProvider {
     ///
     /// The lock is held across the untrusted borrower callback and only released
     /// after the post-callback repayment verification completes, so a malicious
-    /// receiver cannot recursively re-enter `flash_loan`/`flash_loan_batch` and
-    /// drain the pool.
+    /// receiver cannot recursively re-enter `flash_loan`, `flash_loan_multi` or
+    /// `flash_loan_batch` and drain the pool.
     fn acquire_reentrancy_lock(env: &Env) {
         if env.storage().instance().has(&DataKey::ReentrancyLock) {
             panic!("Reentrancy detected: flash loan already in progress");
@@ -330,6 +343,11 @@ impl FlashLoanProvider {
             }
         }
 
+        // Acquire the reentrancy lock before the first token transfer: the batch
+        // callback below is untrusted and could otherwise open a nested
+        // flash_loan_multi whose repayments are counted against this batch.
+        Self::acquire_reentrancy_lock(&env);
+
         let fee_bps = Self::get_fee_bps(env.clone());
         let provider_address = env.current_contract_address();
 
@@ -383,7 +401,10 @@ impl FlashLoanProvider {
             }
         }
 
-        // 5. Emit batch event
+        // 6. Release the lock only after every repayment has been verified.
+        Self::release_reentrancy_lock(&env);
+
+        // 7. Emit batch event
         env.events()
             .publish((symbol_short!("fl_multi"), receiver), loan_details);
     }
@@ -650,6 +671,26 @@ mod pause_tests {
         let env = Env::default();
         let (client, _admin, _contract_id) = setup(&env);
         client.set_fee_bps(&5);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid fee recipient")]
+    fn set_reward_pool_rejects_self_address() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, contract_id) = setup(&env);
+        client.set_reward_pool(&contract_id);
+    }
+
+    #[test]
+    fn set_fee_bps_accepts_boundary_values() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _contract_id) = setup(&env);
+        client.set_fee_bps(&0);
+        assert_eq!(client.get_fee_bps(), 0);
+        client.set_fee_bps(&10_000);
+        assert_eq!(client.get_fee_bps(), 10_000);
     }
 
     // Silence unused import warnings for token clients used only in some tests.

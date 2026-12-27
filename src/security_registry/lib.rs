@@ -121,6 +121,8 @@ impl SecurityRegistry {
         env.storage().instance().remove(&DataKey::PendingAdmin);
         env.events()
             .publish((symbol_short!("adm_cxl"),), current_admin);
+
+        anchorpoint_utils::storage::extend_instance_ttl(&env);
     }
 
     /// Returns the current super admin.
@@ -230,6 +232,9 @@ impl SecurityRegistry {
     // -------------------------------------------------------------------------
 
     /// Pause a specific registered contract.
+    ///
+    /// The flag lives in persistent storage; its TTL (and the instance TTL)
+    /// is extended under the shared policy in `anchorpoint_utils::storage`.
     pub fn pause_contract(env: Env, admin: Address, contract_id: Address) {
         admin.require_auth();
         let stored_admin: Address = env
@@ -243,11 +248,20 @@ impl SecurityRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::ContractPaused(contract_id.clone()), &true);
+        anchorpoint_utils::storage::extend_persistent_ttl(
+            &env,
+            &DataKey::ContractPaused(contract_id.clone()),
+        );
         env.events()
             .publish((symbol_short!("c_pause"),), (admin, contract_id));
+
+        anchorpoint_utils::storage::extend_instance_ttl(&env);
     }
 
     /// Unpause a specific registered contract.
+    ///
+    /// Extends the flag's persistent TTL and the instance TTL like
+    /// `pause_contract`.
     pub fn unpause_contract(env: Env, admin: Address, contract_id: Address) {
         admin.require_auth();
         let stored_admin: Address = env
@@ -261,8 +275,14 @@ impl SecurityRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::ContractPaused(contract_id.clone()), &false);
+        anchorpoint_utils::storage::extend_persistent_ttl(
+            &env,
+            &DataKey::ContractPaused(contract_id.clone()),
+        );
         env.events()
             .publish((symbol_short!("c_unpause"),), (admin, contract_id));
+
+        anchorpoint_utils::storage::extend_instance_ttl(&env);
     }
 
     /// Read-only query returning whether a specific contract is paused.
@@ -278,7 +298,10 @@ impl SecurityRegistry {
 mod tests {
     use super::*;
     use soroban_sdk::{
-        testutils::{storage::Instance as _, Address as _, Events},
+        testutils::{
+            storage::{Instance as _, Persistent as _},
+            Address as _, Events, Ledger as _,
+        },
         vec as svec, IntoVal,
     };
 
@@ -504,6 +527,71 @@ mod tests {
 
         client.unpause_contract(&admin, &target);
         assert!(!client.is_contract_paused(&target));
+    }
+
+    fn contract_pause_ttl(env: &Env, registry_id: &Address, target: &Address) -> u32 {
+        env.as_contract(registry_id, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::ContractPaused(target.clone()))
+        })
+    }
+
+    #[test]
+    fn test_contract_pause_flag_ttl_is_extended_on_write() {
+        use anchorpoint_utils::storage::{TTL_EXTENSION, TTL_THRESHOLD};
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let registry_id = env.register(SecurityRegistry, ());
+        let client = SecurityRegistryClient::new(&env, &registry_id);
+        client.initialize(&admin);
+        let target = Address::generate(&env);
+
+        client.pause_contract(&admin, &target);
+        assert_eq!(contract_pause_ttl(&env, &registry_id, &target), TTL_EXTENSION);
+
+        // Let the flag age until it is just below the extension threshold.
+        // It must still be live and readable.
+        env.ledger()
+            .with_mut(|l| l.sequence_number += TTL_EXTENSION - TTL_THRESHOLD + 1);
+        assert_eq!(
+            contract_pause_ttl(&env, &registry_id, &target),
+            TTL_THRESHOLD - 1
+        );
+        assert!(client.is_contract_paused(&target));
+
+        // The next write extends the flag and the instance back to the full
+        // policy.
+        client.unpause_contract(&admin, &target);
+        assert_eq!(contract_pause_ttl(&env, &registry_id, &target), TTL_EXTENSION);
+        let instance_ttl = env.as_contract(&registry_id, || env.storage().instance().get_ttl());
+        assert_eq!(instance_ttl, TTL_EXTENSION);
+        assert!(!client.is_contract_paused(&target));
+    }
+
+    #[test]
+    fn test_contract_pause_write_above_threshold_does_not_extend() {
+        use anchorpoint_utils::storage::TTL_EXTENSION;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let registry_id = env.register(SecurityRegistry, ());
+        let client = SecurityRegistryClient::new(&env, &registry_id);
+        client.initialize(&admin);
+        let target = Address::generate(&env);
+
+        client.pause_contract(&admin, &target);
+        env.ledger().with_mut(|l| l.sequence_number += 1_000);
+
+        // Still above the threshold, so no rent is paid for an extension.
+        client.unpause_contract(&admin, &target);
+        assert_eq!(
+            contract_pause_ttl(&env, &registry_id, &target),
+            TTL_EXTENSION - 1_000
+        );
     }
 
     // -------------------------------------------------------------------------

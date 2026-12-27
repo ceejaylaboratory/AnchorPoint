@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Info, RefreshCw, CheckCircle2, AlertCircle, ArrowRightLeft } from 'lucide-react';
 import Tooltip from './Tooltip';
+import { formatAmount } from '../lib/amountFormat';
 
 export type QuoteType = 'fixed' | 'indicative';
 
@@ -152,9 +153,9 @@ export const Sep38QuotePanel: React.FC<Sep38QuotePanelProps> = ({
 
             fetchedQuote = {
               id: `quote_${Date.now().toString(36)}`,
-              price: rate.toFixed(4),
-              sellAmount: numericSell.toFixed(2),
-              buyAmount: numericBuy.toFixed(2),
+              price: formatAmount(rate, { minDecimals: 4, maxDecimals: 4 }),
+              sellAmount: formatAmount(numericSell, { minDecimals: 2, maxDecimals: 2 }),
+              buyAmount: formatAmount(numericBuy, { minDecimals: 2, maxDecimals: 2 }),
               sellAsset,
               buyAsset,
               quoteType,

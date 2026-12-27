@@ -63,6 +63,8 @@ pub enum DataKey {
     ProcessedAt(BytesN<32>),
     /// Paused flag for emergency circuit breaker.
     Paused,
+    /// Reentrancy guard held across the untrusted token call in `process_message`.
+    ProcessingLock,
 }
 
 #[contract]
@@ -178,6 +180,23 @@ impl Bridge {
     // Core bridge logic
     // -----------------------------------------------------------------------
 
+    /// Acquires the reentrancy guard used by [`Bridge::process_message`], trapping
+    /// if the bridge is already inside an outbound token call. The wrapped token
+    /// contract is untrusted and runs during the mint/burn below, so it cannot be
+    /// allowed to drive a second message through the same execution.
+    fn acquire_processing_lock(env: &Env) {
+        if env.storage().instance().has(&DataKey::ProcessingLock) {
+            panic!("Reentrancy detected: bridge message already in progress");
+        }
+        env.storage().instance().set(&DataKey::ProcessingLock, &true);
+    }
+
+    /// Releases the guard once the external token call and the supply accounting
+    /// have both completed.
+    fn release_processing_lock(env: &Env) {
+        env.storage().instance().remove(&DataKey::ProcessingLock);
+    }
+
     /// Process a verified cross-chain message.
     ///
     /// The relayer submits a `BridgeMessage` together with a signature over
@@ -234,16 +253,17 @@ impl Bridge {
         env.storage()
             .instance()
             .set(&DataKey::LastRelayerActivity, &env.ledger().timestamp());
+
+        Self::acquire_processing_lock(&env);
         match msg.op {
             BridgeOp::Mint => {
-                // Inbound: tokens locked on source chain → mint wrapped tokens here.
-                env.invoke_contract::<()>(
-                    &msg.token,
-                    &symbol_short!("mint"),
-                    soroban_sdk::vec![&env, msg.recipient.to_val(), msg.amount.into_val(&env)],
-                );
-
-                // Update destination minted tracking
+                // Effects before interactions: the destination supply counter is
+                // credited before the external token call. `msg.token` is untrusted —
+                // a wrapped-token contract runs during `mint` and can call back into
+                // this contract, and a counter still holding the pre-mint value would
+                // feed stale supply into any collateralization check reached from
+                // that callback. Replay protection blocks a full re-entry of the same
+                // message, so this ordering is defense in depth for the accounting.
                 let current_minted: i128 = env
                     .storage()
                     .instance()
@@ -255,6 +275,13 @@ impl Bridge {
                 env.storage().instance().set(
                     &DataKey::DestinationMinted(msg.source_chain, msg.token.clone()),
                     &(current_minted + msg.amount),
+                );
+
+                // Inbound: tokens locked on source chain → mint wrapped tokens here.
+                env.invoke_contract::<()>(
+                    &msg.token,
+                    &symbol_short!("mint"),
+                    soroban_sdk::vec![&env, msg.recipient.to_val(), msg.amount.into_val(&env)],
                 );
 
                 // Topic: op symbol only; all details in data. source_chain (u32) is small.
@@ -278,14 +305,8 @@ impl Bridge {
                     msg.amount,
                 );
 
-                // Outbound: burn wrapped tokens here → unlock on source chain.
-                env.invoke_contract::<()>(
-                    &msg.token,
-                    &symbol_short!("burn"),
-                    soroban_sdk::vec![&env, msg.recipient.to_val(), msg.amount.into_val(&env)],
-                );
-
-                // Update destination minted tracking
+                // Same ordering as the mint arm: debit the destination supply
+                // before handing control to the token contract.
                 let current_minted: i128 = env
                     .storage()
                     .instance()
@@ -297,6 +318,13 @@ impl Bridge {
                 env.storage().instance().set(
                     &DataKey::DestinationMinted(msg.source_chain, msg.token.clone()),
                     &(current_minted - msg.amount),
+                );
+
+                // Outbound: burn wrapped tokens here → unlock on source chain.
+                env.invoke_contract::<()>(
+                    &msg.token,
+                    &symbol_short!("burn"),
+                    soroban_sdk::vec![&env, msg.recipient.to_val(), msg.amount.into_val(&env)],
                 );
 
                 // Topic: op symbol only; all details in data.
@@ -312,6 +340,7 @@ impl Bridge {
                 );
             }
         }
+        Self::release_processing_lock(&env);
     }
 
     // -----------------------------------------------------------------------
@@ -820,6 +849,52 @@ mod tests {
         assert_eq!(
             client.get_destination_minted(&source_chain, &token_id.address()),
             500
+        );
+    }
+
+    #[test]
+    fn test_process_message_releases_the_reentrancy_guard() {
+        let (env, client, admin, relayer, _, secret) = setup_with_secret();
+        let source_chain = 1u32;
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+        let recipient = Address::generate(&env);
+
+        let mut msg = create_bridge_message(
+            &env,
+            source_chain,
+            recipient.clone(),
+            token_id.address(),
+            1000,
+            BridgeOp::Mint,
+        );
+        msg.message_hash = BytesN::from_array(&env, &[7u8; 32]);
+        msg.signature = sign_message(&env, &secret, &msg.message_hash.to_array());
+        client.process_message(&relayer, &msg);
+
+        // The guard exists only to cover the untrusted token call, so it must not
+        // outlive it: a stuck flag would halt every later relay.
+        let still_locked = env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .has(&DataKey::ProcessingLock)
+        });
+        assert!(!still_locked, "process_message must clear its guard");
+
+        let mut second = create_bridge_message(
+            &env,
+            source_chain,
+            recipient,
+            token_id.address(),
+            500,
+            BridgeOp::Mint,
+        );
+        second.message_hash = BytesN::from_array(&env, &[8u8; 32]);
+        second.signature = sign_message(&env, &secret, &second.message_hash.to_array());
+        client.process_message(&relayer, &second);
+
+        assert_eq!(
+            client.get_destination_minted(&source_chain, &token_id.address()),
+            1500
         );
     }
 

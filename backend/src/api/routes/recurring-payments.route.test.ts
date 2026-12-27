@@ -38,7 +38,7 @@ describe('Recurring Payments Routes', () => {
 
     mockService.createSchedule.mockResolvedValue({
       id: 'schedule_1',
-      destination: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      destination: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
       assetCode: 'XLM',
       amount: '10.0',
       cron: '0 0 * * *',
@@ -52,7 +52,7 @@ describe('Recurring Payments Routes', () => {
 
     mockService.updateScheduleStatus.mockResolvedValue({
       id: 'schedule_1',
-      destination: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      destination: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
       assetCode: 'XLM',
       amount: '10.0',
       cron: '0 0 * * *',
@@ -74,7 +74,7 @@ describe('Recurring Payments Routes', () => {
       const response = await request(app)
         .post('/api/recurring-payments')
         .send({
-          destination: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+          destination: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
           assetCode: 'XLM',
           amount: '10.0',
           cron: '0 0 * * *',
@@ -85,7 +85,7 @@ describe('Recurring Payments Routes', () => {
       expect(mockService.createSchedule).toHaveBeenCalledWith(
         'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
         expect.objectContaining({
-          destination: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+          destination: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
           assetCode: 'XLM',
           amount: '10.0',
           cron: '0 0 * * *',
@@ -98,7 +98,7 @@ describe('Recurring Payments Routes', () => {
       const response = await request(app)
         .post('/api/recurring-payments')
         .send({
-          destination: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+          destination: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
           assetCode: 'XLM',
           amount: '10.0',
           cron: 'invalid-cron',
@@ -126,7 +126,7 @@ describe('Recurring Payments Routes', () => {
       const response = await request(app)
         .post('/api/recurring-payments')
         .send({
-          destination: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+          destination: 'GB7KUA47QKRI6Q6X7C3HOC2HEP6VJQRQWQYQF66VJPHJRVMEDJOVML6K',
           assetCode: 'XLM',
           amount: '-10.0',
           cron: '0 0 * * *',

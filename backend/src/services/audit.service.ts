@@ -427,9 +427,3 @@ export class AuditService {
 
 // Export singleton instance
 export const auditService = new AuditService();
-
-// Export action enum
-export { AuditAction };
-
-// Export types
-export type { AuditLogEntry, AuditLogWithHash };

@@ -5,14 +5,41 @@ on:
     branches: ["**"]
     paths:
       - 'backend/**'
+      - 'tools/check-env-docs.*'
+      - 'docs/ENVIRONMENT_MATRIX.md'
+      - '*.env.example'
+      - 'dashboard/.env.example'
+      - 'contracts/.env.example'
       - '.github/workflows/backend.yml'
   pull_request:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'tools/check-env-docs.*'
+      - 'docs/ENVIRONMENT_MATRIX.md'
+      - '*.env.example'
+      - 'dashboard/.env.example'
+      - 'contracts/.env.example'
       - '.github/workflows/backend.yml'
 
 jobs:
+  env-docs-parity:
+    name: Environment docs / .env.example parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate environment docs parity
+        run: npm run validate-env-parity
+
+      - name: Test environment docs checker
+        run: npm run test:env-docs
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest

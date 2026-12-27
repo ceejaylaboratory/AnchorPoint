@@ -307,7 +307,17 @@ pub struct RBACContract;
 #[allow(deprecated)]
 #[contractimpl]
 impl RBACContract {
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the emergency circuit-breaker registry consulted by the role
+    /// revocation paths. Restricted to an account holding the `Admin` role: the
+    /// registry gates whether role changes are permitted, so an unauthenticated
+    /// setter could install one that never restricts anything.
+    pub fn set_security_registry(
+        env: soroban_sdk::Env,
+        caller: soroban_sdk::Address,
+        registry: soroban_sdk::Address,
+    ) {
+        RBAC::require_role(&env, &caller, AccessRole::Admin);
+
         if env
             .storage()
             .instance()
@@ -319,7 +329,7 @@ impl RBACContract {
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
         env.events()
-            .publish((symbol_short!("sec_reg"),), registry);
+            .publish((symbol_short!("sec_reg"),), (caller, registry));
     }
 
     /// Initializes the RBAC contract with an initial administrator.
@@ -610,5 +620,63 @@ mod test {
             client.consume_nonce(&user, &0u64);
         }));
         assert!(result.is_err(), "replayed nonce must be rejected");
+    }
+}
+
+#[cfg(test)]
+mod registry_auth_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    #[test]
+    fn admin_can_set_the_security_registry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(RBACContract, ());
+        let client = RBACContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        client.set_security_registry(&admin, &Address::generate(&env));
+
+        let caller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.set_security_registry(&admin, &Address::generate(&env));
+        }));
+        assert!(caller.is_err(), "registry is one-time only");
+    }
+
+    #[test]
+    fn non_admin_cannot_set_the_security_registry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(RBACContract, ());
+        let client = RBACContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let stranger = Address::generate(&env);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.set_security_registry(&stranger, &Address::generate(&env));
+        }));
+        assert!(
+            result.is_err(),
+            "only the initialized admin may wire the registry"
+        );
+    }
+
+    #[test]
+    fn setting_the_registry_without_auth_reverts() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(RBACContract, ());
+        let client = RBACContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        env.mock_auths(&[]);
+        assert!(client
+            .try_set_security_registry(&admin, &Address::generate(&env))
+            .is_err());
     }
 }

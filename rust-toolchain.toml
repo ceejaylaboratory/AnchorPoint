@@ -1,0 +1,8 @@
+# Pinned Rust toolchain for both Cargo workspaces (`Cargo.toml` and
+# `contracts/Cargo.toml`). rustup picks this file up automatically, locally
+# and in CI. See "Toolchain" in contracts/README.md before changing it.
+[toolchain]
+channel = "1.94.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32v1-none"]
+profile = "minimal"
