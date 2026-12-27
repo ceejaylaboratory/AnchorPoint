@@ -1,7 +1,6 @@
 import prisma from '../lib/prisma';
 import logger from '../utils/logger';
 import { KYCStatus } from '@prisma/client';
-import { encryptPii, decryptPii, isEncryptedPii } from '../lib/pii-encryption';
 import { kycProvider, KycStatus, type KycSubmissionInput } from './kyc-provider.service';
 import {
   defaultWebhookService,
@@ -108,18 +107,12 @@ export class Sep12Service {
       };
     }
 
-    // Encrypt sensitive PII fields before persisting to the database.
-    const encryptedProviderRef =
-      providerRef && !isEncryptedPii(providerRef)
-        ? encryptPii(providerRef, 'kycCustomer.providerRef')
-        : providerRef;
-
     const updatedCustomer = await prisma.kycCustomer.update({
       where: { id: customerId },
       data: {
         status: nextStatus,
         ...(provider ? { provider } : {}),
-        ...(encryptedProviderRef ? { providerRef: encryptedProviderRef } : {}),
+        ...(providerRef ? { providerRef } : {}),
       },
       include: {
         user: {
@@ -188,22 +181,6 @@ export class Sep12Service {
       customer.status,
       rejectionReasons
     );
-  }
-
-  /**
-   * Decrypts sensitive KYC fields for authorized internal consumers only.
-   * Never expose decrypted values to partner webhooks or logs.
-   */
-  public decryptCustomerPii(customer: KycWebhookRecord): KycWebhookRecord {
-    const providerRef = (customer as unknown as { providerRef?: string | null }).providerRef;
-    if (!providerRef || !isEncryptedPii(providerRef)) {
-      return customer;
-    }
-
-    return {
-      ...customer,
-      providerRef: decryptPii(providerRef, 'kycCustomer.providerRef'),
-    } as unknown as KycWebhookRecord;
   }
 }
 

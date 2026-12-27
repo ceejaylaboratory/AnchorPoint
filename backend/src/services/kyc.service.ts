@@ -8,11 +8,7 @@ import { KYCStatus } from "@prisma/client";
 import { config } from "../config/env";
 import { sendKycExpirationWarning } from "./notification.service";
 import logger from "../utils/logger";
-import {
-  encryptPii,
-  decryptPii,
-  assertEncryptionKeyConfigured,
-} from "../utils/pii-encryption";
+import { decryptPii } from "../utils/pii-encryption";
 
 // Re-export for backward compatibility
 export { SUPPORTED_ASSET_CODES as SUPPORTED_ASSETS };
@@ -240,8 +236,6 @@ export const getExpiringKycCustomers = async (daysBeforeExpiration: number = 7) 
     ...customer,
     firstName: customer.firstName ? decryptPii(customer.firstName) : customer.firstName,
     lastName: customer.lastName ? decryptPii(customer.lastName) : customer.lastName,
-    dateOfBirth: customer.dateOfBirth ? decryptPii(customer.dateOfBirth) : customer.dateOfBirth,
-    address: customer.address ? decryptPii(customer.address) : customer.address,
     user: customer.user
       ? {
           ...customer.user,
@@ -251,89 +245,11 @@ export const getExpiringKycCustomers = async (daysBeforeExpiration: number = 7) 
   }));
 };
 
-export interface EncryptedKycPiiInput {
-  firstName?: string | null;
-  lastName?: string | null;
-  dateOfBirth?: string | null;
-  address?: string | null;
-  email?: string | null;
-}
-
-/**
- * Encrypts sensitive KYC/PII fields before persistence. Key configuration is
- * validated up front so we never write plaintext PII to the database.
- */
-export const encryptKycPiiForPersistence = (
-  input: EncryptedKycPiiInput,
-): EncryptedKycPiiInput => {
-  assertEncryptionKeyConfigured();
-
-  return {
-    firstName: input.firstName ? encryptPii(input.firstName) : input.firstName,
-    lastName: input.lastName ? encryptPii(input.lastName) : input.lastName,
-    dateOfBirth: input.dateOfBirth ? encryptPii(input.dateOfBirth) : input.dateOfBirth,
-    address: input.address ? encryptPii(input.address) : input.address,
-    email: input.email ? encryptPii(input.email) : input.email,
-  };
-};
-
-/**
- * Persists KYC PII with encryption applied to all sensitive columns.
- */
-export const upsertEncryptedKycCustomer = async (
-  customerId: string,
-  pii: EncryptedKycPiiInput,
-  status?: KYCStatus,
-) => {
-  const encrypted = encryptKycPiiForPersistence(pii);
-
-  return prisma.kycCustomer.upsert({
-    where: { id: customerId },
-    create: {
-      id: customerId,
-      firstName: encrypted.firstName ?? null,
-      lastName: encrypted.lastName ?? null,
-      dateOfBirth: encrypted.dateOfBirth ?? null,
-      address: encrypted.address ?? null,
-      status: status ?? KYCStatus.PENDING,
-    },
-    update: {
-      ...(encrypted.firstName !== undefined ? { firstName: encrypted.firstName } : {}),
-      ...(encrypted.lastName !== undefined ? { lastName: encrypted.lastName } : {}),
-      ...(encrypted.dateOfBirth !== undefined ? { dateOfBirth: encrypted.dateOfBirth } : {}),
-      ...(encrypted.address !== undefined ? { address: encrypted.address } : {}),
-      ...(status !== undefined ? { status } : {}),
-    },
-  });
-};
-
 export const updateKycStatus = async (customerId: string, status: KYCStatus) => {
   return prisma.kycCustomer.update({
     where: { id: customerId },
     data: { status },
   });
-};
-
-/**
- * Retrieves a single KYC customer with PII decrypted. Intended only for
- * authorized internal service paths (e.g. compliance review).
- */
-export const getDecryptedKycCustomer = async (customerId: string) => {
-  const customer = await prisma.kycCustomer.findUnique({
-    where: { id: customerId },
-  });
-
-  if (!customer) {
-    return null;
-  }
-
-  return {
-    ...customer,
-    firstName: customer.firstName ? decryptPii(customer.firstName) : customer.firstName,
-    lastName: customer.lastName ? decryptPii(customer.lastName) : customer.lastName,
-    dateOfBirth: customer.dateOfBirth ? decryptPii(customer.dateOfBirth) : customer.dateOfBirth,
-    address: customer.address ? decryptPii(customer.address) : customer.address,
-  };
 };
 
 export const processKycExpirationGracePeriod = async (daysBeforeExpiration: number = 7) => {

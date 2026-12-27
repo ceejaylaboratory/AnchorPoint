@@ -1,7 +1,9 @@
 import cron from 'node-cron';
 import logger from '../utils/logger';
 import prisma from '../lib/prisma';
+import { AppError } from '../api/middleware/error.middleware';
 import { Sep24Service } from '../services/sep24.service';
+import { transitionSep24Transaction } from '../services/sep24-transaction.service';
 import { config } from '../config/env';
 
 export class Sep24Worker {
@@ -19,27 +21,13 @@ export class Sep24Worker {
         claimableBalanceId,
       });
 
-      // Update database transaction status to PENDING_EXTERNAL with
-      // optimistic concurrency guard: the WHERE clause includes the current
-      // status so the update only succeeds if no concurrent writer has changed
-      // it since we last read it. A count of 0 means someone else already
-      // moved the transaction — which is fine, not an error.
       try {
-        const { count } = await prisma.transaction.updateMany({
-          where: {
-            id: transactionId,
-            status: { notIn: ['PENDING_EXTERNAL', 'COMPLETED', 'ERROR'] },
-          },
-          data: {
-            status: 'PENDING_EXTERNAL',
-          },
-        });
-        if (count === 0) {
-          logger.info('SEP-24 transaction already at terminal or target status, skipping', {
-            transactionId,
-          });
-        }
+        await transitionSep24Transaction(transactionId, 'pending_external', { claimableBalanceId });
       } catch (dbErr) {
+        if (dbErr instanceof AppError) {
+          // Finished or conflicting: announcing a claimable balance would be wrong.
+          return false;
+        }
         logger.warn('Database transaction update skipped or failed in worker', {
           transactionId,
           error: dbErr instanceof Error ? dbErr.message : String(dbErr),

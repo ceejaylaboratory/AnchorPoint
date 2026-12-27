@@ -1,6 +1,8 @@
+import type { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 import logger from '../utils/logger';
+import { metricsService } from './metrics.service';
 
 /** Number of ledgers processed per bulk indexing batch. */
 export const EVENT_INDEXER_BATCH_SIZE = 50;
@@ -10,7 +12,38 @@ export const WRITE_BATCH_SIZE = 100;
 /** Maximum time (ms) to hold events in the write buffer before flushing. */
 export const WRITE_FLUSH_INTERVAL_MS = 500;
 
-type PendingEvent = Parameters<typeof prisma.contractEvent.createMany>[0]['data'][number];
+type PendingEvent = Prisma.ContractEventCreateManyInput;
+
+function pauseTransition(topics: unknown[]): boolean | null {
+    const names = topics
+        .map((topic) => {
+            if (typeof topic === 'string') {
+                return topic.toLowerCase().replace(/[^a-z]/g, '');
+            }
+            if (topic !== null && typeof topic === 'object') {
+                const variants = Object.keys(topic);
+                if (variants.length === 1 && ['None', 'SwapOnly', 'WithdrawOnly', 'All'].includes(variants[0])) {
+                    return variants[0].toLowerCase();
+                }
+            }
+            return null;
+        });
+
+    if (names.some((name) => name !== null && ['paused', 'pause', 'pausepool', 'brpause', 'tripped', 'voltrip'].includes(name))) {
+        return true;
+    }
+    const unpausedIndex = names.findIndex(
+        (name) => name !== null && ['unpaused', 'brunpause', 'brunpaus'].includes(name),
+    );
+    if (unpausedIndex !== -1) {
+        const targetTier = names[unpausedIndex + 1];
+        return targetTier !== undefined && targetTier !== 'none';
+    }
+    if (names.some((name) => name !== null && ['unpause', 'unpausepool', 'resumed'].includes(name))) {
+        return false;
+    }
+    return null;
+}
 
 export class EventIndexerService {
     private rpcServer: rpc.Server;
@@ -106,27 +139,11 @@ export class EventIndexerService {
 
     /**
      * Resolve the next ledger to begin indexing from.
-     * Uses persistent cursor stored in DB for crash-safe resumption.
+     * Falls back to the newest indexed event for crash-safe resumption.
      */
     private async resolveStartLedger(): Promise<number> {
         if (this.lastIndexedLedger !== null) {
             return this.lastIndexedLedger + 1;
-        }
-
-        // Check for persisted cursor in database first
-        const cursor = await prisma.systemConfig.findFirst({
-            where: { key: 'event_indexer_cursor' },
-            select: { value: true },
-        });
-
-        if (cursor && cursor.value) {
-            try {
-                const parsed = JSON.parse(cursor.value);
-                this.lastIndexedLedger = parsed.lastLedger;
-                return parsed.lastLedger + 1;
-            } catch {
-                // Invalid cursor format, fall through to DB query
-            }
         }
 
         const lastEvent = await prisma.contractEvent.findFirst({
@@ -214,6 +231,11 @@ export class EventIndexerService {
                 value: JSON.stringify(value),
                 type: event.type,
             });
+
+            const paused = pauseTransition(topics);
+            if (paused !== null) {
+                metricsService.recordContractPauseTransition(event.contractId, paused);
+            }
 
             logger.debug(`Enqueued event ${event.id} (buffer size: ${this.writeBuffer.length})`);
         } catch (error) {

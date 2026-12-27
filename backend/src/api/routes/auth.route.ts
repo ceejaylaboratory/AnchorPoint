@@ -3,6 +3,13 @@ import { RedisService } from '../../services/redis.service';
 import { getChallenge, getToken, refreshToken } from '../controllers/auth.controller';
 import { sep10ChallengeLimiter } from '../middleware/rate-limit.middleware';
 import { sepFlowMetricsMiddleware } from '../middleware/sep-flow-metrics.middleware';
+import { validate } from '../middleware/validate.middleware';
+import {
+  authBodySchema,
+  challengeQuerySchema,
+  refreshBodySchema,
+  tokenBodySchema,
+} from '../schemas/auth.schemas';
 import { revokeToken } from '../../services/jwt-blacklist.service';
 
 const challengeLimiter = (req: Request, res: Response, next: any) =>
@@ -146,7 +153,7 @@ router.options('/refresh', (req: Request, res: Response) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post('/', challengeLimiter, async (req: Request, res: Response) => {
+router.post('/', challengeLimiter, validate({ query: challengeQuerySchema, body: authBodySchema }), async (req: Request, res: Response) => {
   if (typeof req.body?.transaction === 'string' && !req.body?.account && !req.query?.account) {
     return getToken(req, res, redisService);
   }
@@ -173,7 +180,7 @@ router.post('/', challengeLimiter, async (req: Request, res: Response) => {
  *       400:
  *         description: Invalid request parameters
  */
-router.get('/', challengeLimiter, async (req: Request, res: Response) => {
+router.get('/', challengeLimiter, validate({ query: challengeQuerySchema }), async (req: Request, res: Response) => {
   return getChallenge(req, res, redisService);
 });
 
@@ -259,7 +266,7 @@ router.get('/', challengeLimiter, async (req: Request, res: Response) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post('/token', async (req: Request, res: Response) => {
+router.post('/token', validate({ body: tokenBodySchema }), async (req: Request, res: Response) => {
   return getToken(req, res, redisService);
 });
 
@@ -288,7 +295,7 @@ router.post('/token', async (req: Request, res: Response) => {
  *       400:
  *         description: Invalid or expired challenge
  */
-router.post('/auth', async (req: Request, res: Response) => {
+router.post('/auth', validate({ query: challengeQuerySchema, body: authBodySchema }), async (req: Request, res: Response) => {
   if (typeof req.body?.account === 'string' || typeof req.query?.account === 'string') {
     return getChallenge(req, res, redisService);
   }
@@ -320,7 +327,7 @@ router.post('/auth', async (req: Request, res: Response) => {
  *       401:
  *         description: Invalid, expired, or reused refresh token
  */
-router.post('/refresh', async (req: Request, res: Response) => {
+router.post('/refresh', validate({ body: refreshBodySchema }), async (req: Request, res: Response) => {
   return refreshToken(req, res, redisService);
 });
 

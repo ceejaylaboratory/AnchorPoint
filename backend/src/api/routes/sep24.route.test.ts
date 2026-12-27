@@ -23,8 +23,11 @@ jest.mock('../../lib/prisma', () => ({
     },
     transaction: {
       findFirst: jest.fn(),
-      update: jest.fn(),
+      findUnique: jest.fn(),
+      create: jest.fn(async () => ({})),
+      updateManyAndReturn: jest.fn(),
     },
+    user: { createMany: jest.fn(), findUniqueOrThrow: jest.fn(async () => ({ id: 'user-1' })) },
   },
 }));
 
@@ -454,13 +457,9 @@ describe('SEP-24 Routes', () => {
         idempotencyKey: 'sep24:tx-1:pending_user->completed',
       });
       const prisma = require('../../lib/prisma').default;
-      prisma.transaction.update.mockResolvedValueOnce({
-        id: 'tx-1',
-        amount: '10',
-        assetCode: 'USDC',
-        stellarTxId: null,
-        externalId: null,
-      });
+      const row = { id: 'tx-1', amount: '10', assetCode: 'USDC', stellarTxId: null, externalId: null };
+      prisma.transaction.findUnique.mockResolvedValueOnce({ ...row, status: 'PENDING_USER' });
+      prisma.transaction.updateManyAndReturn.mockResolvedValueOnce([{ ...row, status: 'COMPLETED' }]);
 
       const res = await request(app)
         .patch('/transactions/tx-1/status')
@@ -489,7 +488,8 @@ describe('SEP-24 Routes', () => {
       });
       (Sep24Service.notifyStatusChange as jest.Mock).mockResolvedValueOnce({ delivered: true });
       const prisma = require('../../lib/prisma').default;
-      prisma.transaction.update.mockResolvedValueOnce({ id: 'tx-2' });
+      prisma.transaction.findUnique.mockResolvedValueOnce({ id: 'tx-2', status: 'PENDING_ANCHOR' });
+      prisma.transaction.updateManyAndReturn.mockResolvedValueOnce([{ id: 'tx-2', status: 'PENDING_EXTERNAL' }]);
       const { redis } = require('../../lib/redis');
 
       const res = await request(app)
@@ -497,10 +497,12 @@ describe('SEP-24 Routes', () => {
         .send({ status: 'pending_external', claimable_balance_id: 'cb-123' });
 
       expect(res.statusCode).toBe(200);
-      expect(prisma.transaction.update).toHaveBeenCalledWith({
-        where: { id: 'tx-2' },
-        data: { status: 'PENDING_EXTERNAL', claimableBalanceId: 'cb-123' },
-      });
+      expect(prisma.transaction.updateManyAndReturn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'tx-2', status: 'PENDING_ANCHOR' },
+          data: { status: 'PENDING_EXTERNAL', claimableBalanceId: 'cb-123' },
+        }),
+      );
       expect(redis.publish).toHaveBeenCalledWith('sep24:tx:tx-2', expect.any(String));
       const payload = JSON.parse((redis.publish as jest.Mock).mock.calls.at(-1)[1]);
       expect(payload).toEqual(

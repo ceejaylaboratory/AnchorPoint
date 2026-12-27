@@ -16,6 +16,10 @@ pub enum DataKey {
     Processed(BytesN<32>),
     /// Emergency pause flag (bool).
     Paused,
+    /// Chain ID of the chain this bridge is deployed on (u32).
+    ChainId,
+    /// Used nonces per source chain for replay protection ((u32, u64) -> bool).
+    Nonce(u32, u64),
 }
 
 /// Client for cross-contract invocation of the Bridge Stub contract.
@@ -53,6 +57,7 @@ impl BridgeContractClient<'_> {
         amount: &i128,
         source_chain: &u32,
         nonce: &u64,
+        expires_at: &u64,
         message_hash: &BytesN<32>,
         signature: &BytesN<64>,
     ) {
@@ -65,6 +70,7 @@ impl BridgeContractClient<'_> {
                 *amount,
                 *source_chain,
                 *nonce,
+                *expires_at,
                 message_hash.clone(),
                 signature.clone(),
             )
@@ -79,17 +85,20 @@ pub struct BridgeStub;
 #[contractimpl]
 impl BridgeStub {
     /// Initialize the bridge with an admin, the token to bridge, the authorized relayer address,
-    /// and the relayer's Ed25519 public key used for signature verification.
+    /// the relayer's Ed25519 public key used for signature verification, and the chain ID of
+    /// the chain this bridge is deployed on.
     pub fn initialize(
         env: Env,
         admin: Address,
         bridge_token: Address,
         relayer: Address,
         relayer_key: BytesN<32>,
+        chain_id: u32,
     ) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
+        env.storage().instance().set(&DataKey::ChainId, &chain_id);
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -116,6 +125,10 @@ impl BridgeStub {
         user.require_auth();
         Self::require_not_paused(&env);
         assert!(amount > 0, "amount must be positive");
+        assert!(
+            dest_chain != Self::chain_id(&env),
+            "invalid destination chain"
+        );
 
         let bridge_token: Address = env
             .storage()
@@ -140,10 +153,17 @@ impl BridgeStub {
     ///   1. **Ed25519 signature verification** — the relayer must provide a valid
     ///      signature over `message_hash` using the registered relayer key.  Any
     ///      tampered or forged payload will be rejected.
-    ///   2. **Replay protection** — `message_hash` is recorded in persistent storage
-    ///      after the first successful execution.  Subsequent submissions of the same
-    ///      hash are rejected, preventing an attacker from replaying a previously
-    ///      valid message.
+    ///   2. **Payload binding** — `message_hash` must equal the hash this contract
+    ///      computes from the payload (see [`BridgeStub::message_hash`]), so a valid
+    ///      signature cannot be reused with a different recipient, amount, chain,
+    ///      nonce or expiry.
+    ///   3. **Chain IDs and expiry** — the source chain must not be this chain, the
+    ///      destination chain is this chain (it is part of the hash), and the
+    ///      message is rejected after `expires_at` (ledger timestamp, seconds).
+    ///   4. **Replay protection** — `message_hash` and the `(source_chain, nonce)`
+    ///      pair are recorded in persistent storage before any tokens move.
+    ///      Subsequent submissions of the same hash or nonce are rejected,
+    ///      preventing an attacker from replaying a previously valid message.
     pub fn mint(
         env: Env,
         relayer: Address,
@@ -151,12 +171,16 @@ impl BridgeStub {
         amount: i128,
         source_chain: u32,
         nonce: u64,
+        expires_at: u64,
         message_hash: BytesN<32>,
         signature: BytesN<64>,
     ) {
         relayer.require_auth();
         Self::require_not_paused(&env);
         assert!(amount > 0, "amount must be positive");
+        let chain_id = Self::chain_id(&env);
+        assert!(source_chain != chain_id, "invalid source chain");
+        assert!(env.ledger().timestamp() <= expires_at, "message expired");
 
         // Verify the relayer address matches the registered one.
         let authorized_relayer: Address = env
@@ -166,6 +190,20 @@ impl BridgeStub {
             .unwrap();
         if relayer != authorized_relayer {
             panic!("not authorized relayer");
+        }
+
+        // The signed hash must commit to exactly this payload.
+        let expected_hash = Self::hash_message(
+            &env,
+            source_chain,
+            chain_id,
+            nonce,
+            &recipient,
+            amount,
+            expires_at,
+        );
+        if message_hash != expected_hash {
+            panic!("message hash mismatch");
         }
 
         // ----------------------------------------------------------------
@@ -189,13 +227,19 @@ impl BridgeStub {
         // ----------------------------------------------------------------
         // 2. Replay protection
         // ----------------------------------------------------------------
-        // Record `message_hash` in persistent storage so the same message
-        // can never be executed twice.
+        // Record `message_hash` and the source-chain nonce in persistent
+        // storage before the transfer, so the same message can never be
+        // executed twice.
         let processed_key = DataKey::Processed(message_hash.clone());
         if env.storage().persistent().has(&processed_key) {
             panic!("message already processed");
         }
+        let nonce_key = DataKey::Nonce(source_chain, nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            panic!("nonce already used");
+        }
         env.storage().persistent().set(&processed_key, &true);
+        env.storage().persistent().set(&nonce_key, &true);
 
         // Mint/Transfer tokens
         let bridge_token: Address = env
@@ -230,6 +274,25 @@ impl BridgeStub {
         env.storage()
             .instance()
             .set(&DataKey::RelayerKey, &new_relayer_key);
+        env.events().publish(
+            (symbol_short!("br_relay"), admin),
+            (new_relayer, new_relayer_key),
+        );
+    }
+
+    /// Returns the hash a relayer must sign to mint `amount` to `recipient` on
+    /// this chain for the message `nonce` from `source_chain`, valid until
+    /// `expires_at`.
+    pub fn message_hash(
+        env: Env,
+        source_chain: u32,
+        nonce: u64,
+        recipient: Address,
+        amount: i128,
+        expires_at: u64,
+    ) -> BytesN<32> {
+        let chain_id = Self::chain_id(&env);
+        Self::hash_message(&env, source_chain, chain_id, nonce, &recipient, amount, expires_at)
     }
 
     /// Returns whether the given message hash has already been processed.
@@ -275,6 +338,34 @@ impl BridgeStub {
         env.events().publish((symbol_short!("br_unpaus"), admin), ());
     }
 
+    fn chain_id(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ChainId)
+            .expect("chain id not set")
+    }
+
+    /// SHA-256 over this contract's address and every field of the message.
+    fn hash_message(
+        env: &Env,
+        source_chain: u32,
+        dest_chain: u32,
+        nonce: u64,
+        recipient: &Address,
+        amount: i128,
+        expires_at: u64,
+    ) -> BytesN<32> {
+        let mut payload = Bytes::new(env);
+        payload.append(&env.current_contract_address().to_xdr(env));
+        payload.append(&Bytes::from_array(env, &source_chain.to_be_bytes()));
+        payload.append(&Bytes::from_array(env, &dest_chain.to_be_bytes()));
+        payload.append(&Bytes::from_array(env, &nonce.to_be_bytes()));
+        payload.append(&recipient.clone().to_xdr(env));
+        payload.append(&Bytes::from_array(env, &amount.to_be_bytes()));
+        payload.append(&Bytes::from_array(env, &expires_at.to_be_bytes()));
+        env.crypto().sha256(&payload).into()
+    }
+
     fn require_not_paused(env: &Env) {
         let paused: bool = env
             .storage()
@@ -292,10 +383,17 @@ mod tests {
 
     use super::*;
     use soroban_sdk::{
-        testutils::Address as _,
+        testutils::{Address as _, Ledger},
         token,
         Address, BytesN, Env,
     };
+
+    /// Chain ID the test bridge is deployed on.
+    const CHAIN_ID: u32 = 7;
+    /// Source chain used by inbound test messages.
+    const SOURCE_CHAIN: u32 = 1;
+    /// Expiry far in the future for messages that should not expire.
+    const NO_EXPIRY: u64 = u64::MAX;
 
     /// Generate a fresh Ed25519 key pair and return (secret_bytes, public_key_BytesN<32>).
     fn gen_keypair(env: &Env) -> ([u8; 32], BytesN<32>) {
@@ -311,6 +409,23 @@ mod tests {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(secret);
         let sig = signing_key.sign(message);
         BytesN::from_array(env, &sig.to_bytes())
+    }
+
+    /// Hash a message the way the bridge does and sign it with the relayer key.
+    fn signed_message(
+        env: &Env,
+        bridge_client: &BridgeStubClient,
+        secret: &[u8; 32],
+        recipient: &Address,
+        amount: i128,
+        source_chain: u32,
+        nonce: u64,
+        expires_at: u64,
+    ) -> (BytesN<32>, BytesN<64>) {
+        let message_hash =
+            bridge_client.message_hash(&source_chain, &nonce, recipient, &amount, &expires_at);
+        let signature = sign(env, secret, &message_hash.to_array());
+        (message_hash, signature)
     }
 
     fn setup_with_secret() -> (Env, BridgeStubClient<'static>, Address, Address, Address, [u8; 32]) {
@@ -331,7 +446,7 @@ mod tests {
 
         let bridge_id = env.register_contract(None, BridgeStub);
         let bridge_client = BridgeStubClient::new(&env, &bridge_id);
-        bridge_client.initialize(&admin, &token_id.address(), &relayer, &relayer_key);
+        bridge_client.initialize(&admin, &token_id.address(), &relayer, &relayer_key, &CHAIN_ID);
 
         // Give bridge contract some tokens for minting
         token_sac.mint(&bridge_id, &100_000);
@@ -358,7 +473,7 @@ mod tests {
         let bridge2 = env.register_contract(None, BridgeStub);
         let relayer2 = Address::generate(&env);
         let client2 = BridgeStubClient::new(&env, &bridge2);
-        client2.initialize(&_admin, &token_id2.address(), &relayer2, &relayer_key2);
+        client2.initialize(&_admin, &token_id2.address(), &relayer2, &relayer_key2, &CHAIN_ID);
 
         let dest_recipient = BytesN::from_array(&env, &[7u8; 32]);
         client2.burn(&user, &100, &2, &dest_recipient);
@@ -369,13 +484,14 @@ mod tests {
         let (env, bridge_client, _admin, relayer, token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
 
-        let message_hash = BytesN::from_array(&env, &[0x10u8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 42, NO_EXPIRY);
 
-        bridge_client.mint(&relayer, &recipient, &100, &1, &42, &message_hash, &signature);
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &42, &NO_EXPIRY, &message_hash, &signature);
 
         // Replay protection: hash is now marked as processed.
         assert!(bridge_client.is_processed(&message_hash));
+        assert_eq!(token::Client::new(&env, &token_addr).balance(&recipient), 100);
     }
 
     // -----------------------------------------------------------------------
@@ -385,15 +501,16 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_mint_with_invalid_signature_is_rejected() {
-        let (env, bridge_client, _admin, relayer, _token_addr, _secret) = setup_with_secret();
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
 
-        let message_hash = BytesN::from_array(&env, &[0xABu8; 32]);
+        let (message_hash, _) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
         // Use all-zero bytes as a completely invalid signature.
         let bad_signature = BytesN::from_array(&env, &[0u8; 64]);
 
         // Should panic because signature verification fails.
-        bridge_client.mint(&relayer, &recipient, &100, &1, &1, &message_hash, &bad_signature);
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &bad_signature);
     }
 
     #[test]
@@ -402,13 +519,165 @@ mod tests {
         let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
 
-        // Sign a *different* message, then submit with a different hash.
-        let signed_message = [0xAAu8; 32];
-        let submitted_hash = BytesN::from_array(&env, &[0xBBu8; 32]); // does not match
-        let signature = sign(&env, &secret, &signed_message);
+        // Sign a *different* message, then submit with the correct hash.
+        let signed_message_bytes = [0xAAu8; 32];
+        let (submitted_hash, _) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+        let signature = sign(&env, &secret, &signed_message_bytes);
 
-        // Signature is valid for signed_message but submitted_hash is different → reject.
-        bridge_client.mint(&relayer, &recipient, &100, &1, &1, &submitted_hash, &signature);
+        // Signature is valid for signed_message_bytes but not for submitted_hash → reject.
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &submitted_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_mint_signed_by_other_key_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, _secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, _) =
+            signed_message(&env, &bridge_client, &[2u8; 32], &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+        // Signed with a key that is not the registered relayer key.
+        let signature = sign(&env, &[2u8; 32], &message_hash.to_array());
+
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tampered payload tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[should_panic(expected = "message hash mismatch")]
+    fn test_tampered_amount_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+
+        // Valid signature for 100, submitted with 10_000.
+        bridge_client.mint(&relayer, &recipient, &10_000, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "message hash mismatch")]
+    fn test_tampered_recipient_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+
+        bridge_client.mint(&relayer, &attacker, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "message hash mismatch")]
+    fn test_tampered_nonce_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &2, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "message hash mismatch")]
+    fn test_tampered_expiry_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, 1_000);
+
+        // Extending the expiry changes the payload.
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    // -----------------------------------------------------------------------
+    // Chain ID tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[should_panic(expected = "message hash mismatch")]
+    fn test_tampered_source_chain_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+
+        bridge_client.mint(&relayer, &recipient, &100, &(SOURCE_CHAIN + 1), &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "message hash mismatch")]
+    fn test_message_for_other_destination_chain_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        // A valid message addressed to chain 99 instead of this bridge's chain.
+        let message_hash = env.as_contract(&bridge_client.address, || {
+            BridgeStub::hash_message(&env, SOURCE_CHAIN, 99, 1, &recipient, 100, NO_EXPIRY)
+        });
+        let signature = sign(&env, &secret, &message_hash.to_array());
+
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid source chain")]
+    fn test_source_chain_equal_to_own_chain_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, CHAIN_ID, 1, NO_EXPIRY);
+
+        bridge_client.mint(&relayer, &recipient, &100, &CHAIN_ID, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid destination chain")]
+    fn test_burn_to_own_chain_is_rejected() {
+        let (env, bridge_client, _admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let user = Address::generate(&env);
+        let dest_recipient = BytesN::from_array(&env, &[7u8; 32]);
+        bridge_client.burn(&user, &100, &CHAIN_ID, &dest_recipient);
+    }
+
+    // -----------------------------------------------------------------------
+    // Expiry tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[should_panic(expected = "message expired")]
+    fn test_expired_message_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, 1_000);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_001);
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &1_000, &message_hash, &signature);
+    }
+
+    #[test]
+    fn test_message_accepted_at_expiry() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, 1_000);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &1_000, &message_hash, &signature);
+        assert!(bridge_client.is_processed(&message_hash));
     }
 
     // -----------------------------------------------------------------------
@@ -421,14 +690,47 @@ mod tests {
         let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
 
-        let message_hash = BytesN::from_array(&env, &[0x99u8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 50, SOURCE_CHAIN, 1, NO_EXPIRY);
 
         // First call — should succeed.
-        bridge_client.mint(&relayer, &recipient, &50, &1, &1, &message_hash, &signature);
+        bridge_client.mint(&relayer, &recipient, &50, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
 
         // Second call with same hash — must be rejected as a replay.
-        bridge_client.mint(&relayer, &recipient, &50, &1, &1, &message_hash, &signature);
+        bridge_client.mint(&relayer, &recipient, &50, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+    }
+
+    #[test]
+    #[should_panic(expected = "nonce already used")]
+    fn test_reused_nonce_with_new_payload_is_rejected() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (hash1, sig1) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 50, SOURCE_CHAIN, 1, NO_EXPIRY);
+        bridge_client.mint(&relayer, &recipient, &50, &SOURCE_CHAIN, &1, &NO_EXPIRY, &hash1, &sig1);
+
+        // Same source chain and nonce, different amount → different hash, same nonce.
+        let (hash2, sig2) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 60, SOURCE_CHAIN, 1, NO_EXPIRY);
+        bridge_client.mint(&relayer, &recipient, &60, &SOURCE_CHAIN, &1, &NO_EXPIRY, &hash2, &sig2);
+    }
+
+    #[test]
+    fn test_same_nonce_from_different_source_chains_is_allowed() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (hash1, sig1) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 10, 1, 5, NO_EXPIRY);
+        let (hash2, sig2) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 10, 2, 5, NO_EXPIRY);
+
+        bridge_client.mint(&relayer, &recipient, &10, &1, &5, &NO_EXPIRY, &hash1, &sig1);
+        bridge_client.mint(&relayer, &recipient, &10, &2, &5, &NO_EXPIRY, &hash2, &sig2);
+
+        assert!(bridge_client.is_processed(&hash1));
+        assert!(bridge_client.is_processed(&hash2));
     }
 
     #[test]
@@ -436,18 +738,35 @@ mod tests {
         let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
 
-        let hash1 = BytesN::from_array(&env, &[0x01u8; 32]);
-        let hash2 = BytesN::from_array(&env, &[0x02u8; 32]);
-
-        let sig1 = sign(&env, &secret, &hash1.to_array());
-        let sig2 = sign(&env, &secret, &hash2.to_array());
+        let (hash1, sig1) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 10, SOURCE_CHAIN, 1, NO_EXPIRY);
+        let (hash2, sig2) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 10, SOURCE_CHAIN, 2, NO_EXPIRY);
 
         // Both should succeed (different hashes).
-        bridge_client.mint(&relayer, &recipient, &10, &1, &1, &hash1, &sig1);
-        bridge_client.mint(&relayer, &recipient, &10, &1, &2, &hash2, &sig2);
+        bridge_client.mint(&relayer, &recipient, &10, &SOURCE_CHAIN, &1, &NO_EXPIRY, &hash1, &sig1);
+        bridge_client.mint(&relayer, &recipient, &10, &SOURCE_CHAIN, &2, &NO_EXPIRY, &hash2, &sig2);
 
         assert!(bridge_client.is_processed(&hash1));
         assert!(bridge_client.is_processed(&hash2));
+    }
+
+    #[test]
+    fn test_rejected_mint_does_not_mark_message_processed() {
+        let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
+        let recipient = Address::generate(&env);
+
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
+
+        // A tampered submission fails and leaves no state behind...
+        let res = bridge_client.try_mint(&relayer, &recipient, &999, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+        assert!(res.is_err());
+        assert!(!bridge_client.is_processed(&message_hash));
+
+        // ...so the genuine message still goes through once.
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
+        assert!(bridge_client.is_processed(&message_hash));
     }
 
     // -----------------------------------------------------------------------
@@ -461,11 +780,11 @@ mod tests {
         let rogue_relayer = Address::generate(&env);
         let recipient = Address::generate(&env);
 
-        let message_hash = BytesN::from_array(&env, &[0xFFu8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
 
         // rogue_relayer is not the registered relayer → must be rejected.
-        bridge_client.mint(&rogue_relayer, &recipient, &100, &1, &1, &message_hash, &signature);
+        bridge_client.mint(&rogue_relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
     }
 
     // -----------------------------------------------------------------------
@@ -482,6 +801,31 @@ mod tests {
 
         bridge_client.unpause(&admin);
         assert!(!bridge_client.is_paused());
+    }
+
+    #[test]
+    fn test_set_relayer_emits_event() {
+        use soroban_sdk::{testutils::Events, vec, IntoVal};
+
+        let (env, bridge_client, admin, _relayer, _token_addr, _secret) = setup_with_secret();
+        let new_relayer = Address::generate(&env);
+        let new_key = BytesN::from_array(&env, &[9u8; 32]);
+
+        bridge_client.set_relayer(&admin, &new_relayer, &new_key);
+
+        let events = env.events().all();
+        let last = events.get(events.len() - 1).unwrap();
+        assert_eq!(
+            vec![&env, last],
+            vec![
+                &env,
+                (
+                    bridge_client.address.clone(),
+                    (symbol_short!("br_relay"), admin.clone()).into_val(&env),
+                    (new_relayer.clone(), new_key.clone()).into_val(&env),
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -517,23 +861,23 @@ mod tests {
     fn test_mint_blocked_when_paused() {
         let (env, bridge_client, admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
-        let message_hash = BytesN::from_array(&env, &[0x42u8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
 
         bridge_client.pause(&admin);
-        bridge_client.mint(&relayer, &recipient, &100, &1, &1, &message_hash, &signature);
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
     }
 
     #[test]
     fn test_operations_resume_after_unpause() {
         let (env, bridge_client, admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
-        let message_hash = BytesN::from_array(&env, &[0x43u8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 100, SOURCE_CHAIN, 1, NO_EXPIRY);
 
         bridge_client.pause(&admin);
         bridge_client.unpause(&admin);
-        bridge_client.mint(&relayer, &recipient, &100, &1, &1, &message_hash, &signature);
+        bridge_client.mint(&relayer, &recipient, &100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
         assert!(bridge_client.is_processed(&message_hash));
     }
 
@@ -564,9 +908,9 @@ mod tests {
     fn test_mint_zero_amount_rejected() {
         let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
-        let message_hash = BytesN::from_array(&env, &[0x44u8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
-        bridge_client.mint(&relayer, &recipient, &0, &1, &1, &message_hash, &signature);
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, 0, SOURCE_CHAIN, 1, NO_EXPIRY);
+        bridge_client.mint(&relayer, &recipient, &0, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
     }
 
     #[test]
@@ -574,8 +918,8 @@ mod tests {
     fn test_mint_negative_amount_rejected() {
         let (env, bridge_client, _admin, relayer, _token_addr, secret) = setup_with_secret();
         let recipient = Address::generate(&env);
-        let message_hash = BytesN::from_array(&env, &[0x45u8; 32]);
-        let signature = sign(&env, &secret, &message_hash.to_array());
-        bridge_client.mint(&relayer, &recipient, &-100, &1, &1, &message_hash, &signature);
+        let (message_hash, signature) =
+            signed_message(&env, &bridge_client, &secret, &recipient, -100, SOURCE_CHAIN, 1, NO_EXPIRY);
+        bridge_client.mint(&relayer, &recipient, &-100, &SOURCE_CHAIN, &1, &NO_EXPIRY, &message_hash, &signature);
     }
 }

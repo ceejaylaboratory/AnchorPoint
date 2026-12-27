@@ -1,5 +1,14 @@
 import { Router, Request, Response } from 'express';
 import { sep38Controller } from '../controllers/sep38.controller';
+import { validate } from '../middleware/validate.middleware';
+import {
+  sep38ErrorToken,
+  sep38HistoryQuerySchema,
+  sep38PriceHistoryQuerySchema,
+  sep38PriceQuerySchema,
+  sep38QuoteBodySchema,
+} from '../schemas/sep.schemas';
+import { getRequestId, toFieldIssues, validationErrorBody } from '../../utils/api-error';
 import { metricsService } from '../../services/metrics.service';
 import { fxAnalyticsService } from '../../services/fx_analytics.service';
 
@@ -100,17 +109,9 @@ const router = Router();
  *                 message:
  *                   type: string
  */
-router.get('/price', async (req: Request, res: Response) => {
+router.get('/price', validate({ query: sep38PriceQuerySchema }, { error: sep38ErrorToken }), async (req: Request, res: Response) => {
   try {
     const { source_asset, source_amount, destination_asset, context } = req.query;
-
-    // Validate required parameters
-    if (!source_asset || !source_amount || !destination_asset) {
-      return res.status(400).json({
-        error: 'missing_required_params',
-        message: 'Missing required parameters: source_asset, source_amount, destination_asset',
-      });
-    }
 
     const priceQuote = await sep38Controller.getPriceQuote(
       source_asset as string,
@@ -233,20 +234,18 @@ router.post('/quote', async (req: Request, res: Response) => {
   try {
     metricsService.incrementSep38QuoteRequests('attempted');
 
-    const { source_asset, source_amount, destination_asset, context } = req.body;
-
-    if (!source_asset || !source_amount || !destination_asset) {
+    const parsed = sep38QuoteBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
       statusLabel = 'bad_request';
       metricsService.incrementSep38QuoteRequests('bad_request');
-      return res.status(400).json({
-        error: 'missing_required_params',
-        message: 'Missing required parameters: source_asset, source_amount, destination_asset',
-      });
+      const token = sep38ErrorToken(toFieldIssues(parsed.error));
+      return res.status(400).json(validationErrorBody(parsed.error, getRequestId(req, res), token));
     }
+    const { source_asset, source_amount, destination_asset, context } = parsed.data;
 
     const priceQuote = await sep38Controller.createQuote(
       source_asset,
-      String(source_amount),
+      source_amount,
       destination_asset,
       context,
     );
@@ -419,16 +418,9 @@ router.get('/assets', async (req: Request, res: Response) => {
  *                 message:
  *                   type: string
  */
-router.get('/history', async (req: Request, res: Response) => {
+router.get('/history', validate({ query: sep38HistoryQuerySchema }, { error: sep38ErrorToken }), async (req: Request, res: Response) => {
   try {
     const { source_asset, destination_asset } = req.query;
-
-    if (!source_asset || !destination_asset) {
-      return res.status(400).json({
-        error: 'missing_required_params',
-        message: 'Missing required parameters: source_asset, destination_asset',
-      });
-    }
 
     const historicalPrices = await sep38Controller.getPriceHistory(
       source_asset as string,
@@ -463,16 +455,9 @@ router.get('/history', async (req: Request, res: Response) => {
  * - destination_asset: The buy-side asset code  (e.g. "XLM")
  * - hours:             Look-back window in hours (default: 24, max: 168)
  */
-router.get('/prices/history', async (req: Request, res: Response) => {
+router.get('/prices/history', validate({ query: sep38PriceHistoryQuerySchema }, { error: sep38ErrorToken }), async (req: Request, res: Response) => {
   try {
     const { source_asset, destination_asset, hours } = req.query;
-
-    if (!source_asset || !destination_asset) {
-      return res.status(400).json({
-        error: 'missing_required_params',
-        message: 'Missing required parameters: source_asset, destination_asset',
-      });
-    }
 
     const hoursBack = Math.min(
       168,

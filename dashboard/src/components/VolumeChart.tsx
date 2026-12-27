@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ChartSkeleton } from './Skeletons';
+import { formatCompactFiatAmount } from '../lib/amountFormat';
 
 type DataPoint = { label: string; deposits: number; withdrawals: number };
 type Period = '7D' | '1M' | '3M';
@@ -47,9 +48,7 @@ function niceMax(val: number): number {
 }
 
 function formatValue(v: number): string {
-  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(1)}m`;
-  if (v >= 1_000) return `$${(v / 1_000).toFixed(0)}k`;
-  return `$${v}`;
+  return formatCompactFiatAmount(v, { currency: 'USD' });
 }
 
 type TooltipState = { index: number; point: DataPoint } | null;

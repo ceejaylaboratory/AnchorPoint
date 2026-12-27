@@ -43,7 +43,15 @@ pub struct EscrowTimelock;
 
 #[contractimpl]
 impl EscrowTimelock {
-    pub fn set_security_registry(env: soroban_sdk::Env, registry: soroban_sdk::Address) {
+    /// Wires the security registry consulted by `claim` and `refund`. Only the
+    /// escrow's depositor may do it, and only after the escrow is initialized so
+    /// the authority is a known address: a hostile registry would report
+    /// "not paused" and bypass the breaker on a funded escrow.
+    pub fn set_security_registry(
+        env: soroban_sdk::Env,
+        caller: soroban_sdk::Address,
+        registry: soroban_sdk::Address,
+    ) {
         if env
             .storage()
             .instance()
@@ -51,11 +59,19 @@ impl EscrowTimelock {
         {
             panic!("already set");
         }
+        let details: EscrowDetails = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowDetails)
+            .expect("escrow not initialized");
+        caller.require_auth();
+        assert!(caller == details.sender, "only depositor can set security registry");
+
         env.storage()
             .instance()
             .set(&soroban_sdk::symbol_short!("sec_reg"), &registry);
         env.events()
-            .publish((symbol_short!("sec_reg"),), registry);
+            .publish((symbol_short!("sec_reg"),), (caller, registry));
     }
 
     /// Initialize a time-locked escrow contract
@@ -843,5 +859,63 @@ mod tests {
         s.client.cancel_escrow(&s.sender, &1);
         s.client
             .update_beneficiary(&s.recovery, &Address::generate(&s.e));
+    }
+}
+
+#[cfg(test)]
+mod registry_auth_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn funded_escrow(e: &Env) -> (EscrowTimelockClient<'_>, Address, Address) {
+        e.mock_all_auths();
+        let sender = Address::generate(e);
+        let recipient = Address::generate(e);
+        let token_admin = Address::generate(e);
+        let token_id = e.register_stellar_asset_contract_v2(token_admin).address();
+        soroban_sdk::token::StellarAssetClient::new(e, &token_id).mint(&sender, &1000);
+
+        let contract_id = e.register(EscrowTimelock, ());
+        let client = EscrowTimelockClient::new(e, &contract_id);
+        client.initialize(&sender, &recipient, &token_id, &500, &2000);
+        (client, sender, contract_id)
+    }
+
+    #[test]
+    fn depositor_can_wire_the_registry() {
+        let e = Env::default();
+        let (client, sender, _) = funded_escrow(&e);
+        let registry = Address::generate(&e);
+        client.set_security_registry(&sender, &registry);
+    }
+
+    #[test]
+    fn stranger_cannot_wire_the_registry() {
+        let e = Env::default();
+        let (client, _sender, contract_id) = funded_escrow(&e);
+        let stranger = Address::generate(&e);
+        let registry = Address::generate(&e);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.set_security_registry(&stranger, &registry);
+        }));
+        assert!(result.is_err(), "only the depositor may wire the registry");
+        let written = e.as_contract(&contract_id, || {
+            e.storage()
+                .instance()
+                .has(&soroban_sdk::symbol_short!("sec_reg"))
+        });
+        assert!(!written);
+    }
+
+    #[test]
+    fn registry_cannot_be_wired_before_the_escrow_exists() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let contract_id = e.register(EscrowTimelock, ());
+        let client = EscrowTimelockClient::new(&e, &contract_id);
+        assert!(client
+            .try_set_security_registry(&Address::generate(&e), &Address::generate(&e))
+            .is_err());
     }
 }

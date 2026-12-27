@@ -95,6 +95,8 @@ export interface RateLimitOptions {
   standardHeaders?: boolean;
   /** Emit X-RateLimit-* headers. Defaults to false. */
   legacyHeaders?: boolean;
+  /** Identifies the caller being limited. Defaults to the client IP address. */
+  keyGenerator?: (req: Request) => string;
 }
 
 function resolveMax(max: number | ((req: Request) => number) | undefined, req: Request): number {
@@ -131,6 +133,7 @@ export const createRateLimiter = (options: RateLimitOptions = {}) => {
     tierLimits,
     standardHeaders = true,
     legacyHeaders = false,
+    keyGenerator,
   } = options;
 
   const allSkipPaths = [...HEALTH_SKIP_PATHS, ...skipPaths];
@@ -153,6 +156,7 @@ export const createRateLimiter = (options: RateLimitOptions = {}) => {
     message: { error: message },
     standardHeaders,
     legacyHeaders,
+    ...(keyGenerator ? { keyGenerator } : {}),
     skip: (req: Request) => allSkipPaths.some(p => req.path === p || req.path.startsWith(p)),
     store: new RedisWithMemoryFallbackStore(
       new RedisStore({

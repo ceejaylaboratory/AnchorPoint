@@ -393,6 +393,7 @@ function getErrorStatusCode(errorType: BatchErrorType): number {
       return 402;
     case BatchErrorType.SEQUENCE_CONFLICT:
       return 409;
+    case BatchErrorType.ACCOUNT_BUSY:
     case BatchErrorType.NETWORK_ERROR:
       return 503;
     case BatchErrorType.TRANSACTION_FAILED:

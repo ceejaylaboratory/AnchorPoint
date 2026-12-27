@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, NextFunction, Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { QuoteStatus } from '@prisma/client';
 import {
@@ -8,16 +8,33 @@ import {
   normalizeAssetCode,
   SUPPORTED_ASSETS,
 } from '../../services/kyc.service';
+import { z } from 'zod';
 import prisma from '../../lib/prisma';
-import { isValidStellarPublicKey } from '../../utils/stellar-address';
+import { validate } from '../middleware/validate.middleware';
+import { resourceId } from '../schemas/common.schemas';
+import {
+  sep24FeeQuerySchema,
+  sep24InteractiveBodySchema,
+  sep24StatusBodySchema,
+  sep24StreamQuerySchema,
+  transactionLookupQuerySchema,
+} from '../schemas/sep.schemas';
 import { sep24MetricsMiddleware } from '../middleware/sep24-metrics.middleware';
 import { sepFlowMetricsMiddleware } from '../middleware/sep-flow-metrics.middleware';
 import { Sep24Service, Sep24MemoType } from '../../services/sep24.service';
+import { assertSep24Transition } from '../../services/sep24-state';
+import {
+  createSep24Transaction,
+  transitionSep24Transaction,
+  type Sep24Kind,
+} from '../../services/sep24-transaction.service';
 import { FeeService } from '../../services/fee.service';
 import { RedisService } from '../../services/redis.service';
 import { redis } from '../../lib/redis';
 import { emitTransactionStatusUpdate } from '../../lib/socket';
 import { metricsService } from '../../services/metrics.service';
+import { getRequestId } from '../../utils/api-error';
+import logger from '../../utils/logger';
 
 const router = Router();
 
@@ -37,18 +54,6 @@ const mockRedisClient = {
 const redisService = new RedisService(mockRedisClient);
 const feeService = new FeeService(redisService);
 
-const ALLOWED_CALLBACK_PROTOCOLS = ['https:'];
-
-function isValidCallbackUrl(callback: unknown): boolean {
-  if (typeof callback !== 'string') return false;
-  try {
-    const url = new URL(callback);
-    return ALLOWED_CALLBACK_PROTOCOLS.includes(url.protocol);
-  } catch {
-    return false;
-  }
-}
-
 interface InteractiveRequest {
   asset_code: string;
   account?: string;
@@ -60,6 +65,7 @@ interface InteractiveRequest {
   callback?: string;
   memo?: string;
   memo_type?: string;
+  nonce?: string;
 }
 
 const VALID_MEMO_TYPES: Sep24MemoType[] = ['text', 'id', 'hash'];
@@ -89,14 +95,7 @@ const unsupportedAssetResponse = (assetCode: string) => ({
   error: `Asset ${assetCode} is not supported. Supported assets: ${SUPPORTED_ASSETS.join(', ')}`,
 });
 
-const invalidAccountResponse = () => ({
-  error: 'account must be a valid Stellar public key',
-});
-
 const getBaseInteractiveUrl = (): string => process.env.INTERACTIVE_URL || 'http://localhost:3000';
-
-const hasInvalidAccount = (account: unknown): boolean =>
-  account !== undefined && !isValidStellarPublicKey(account);
 
 // Helper to convert Date to Unix epoch seconds
 const toEpochSeconds = (date: Date | null | undefined): number | null => {
@@ -169,21 +168,10 @@ const toEpochSeconds = (date: Date | null | undefined): number | null => {
  *       400:
  *         description: Missing or invalid query parameters
  */
-router.get('/fee', (req: Request, res: Response) => {
+router.get('/fee', validate({ query: sep24FeeQuerySchema }), (req: Request, res: Response) => {
   const { asset_code, operation, amount: amountRaw } = req.query as Record<string, string>;
 
-  if (!asset_code) {
-    return res.status(400).json({ error: 'asset_code is required' });
-  }
-
-  if (!operation || (operation !== 'deposit' && operation !== 'withdrawal')) {
-    return res.status(400).json({ error: 'operation must be deposit or withdrawal' });
-  }
-
   const amount = parseFloat(amountRaw);
-  if (!amountRaw || !isFinite(amount) || amount < 0) {
-    return res.status(400).json({ error: 'amount must be a non-negative number' });
-  }
 
   try {
     const result = feeService.calculateSep24Fee(asset_code, operation as 'deposit' | 'withdrawal', amount);
@@ -229,12 +217,8 @@ router.get('/fee', (req: Request, res: Response) => {
  *       400:
  *         description: Missing transaction id parameter
  */
-router.get('/transaction/sse', (req: Request, res: Response) => {
+router.get('/transaction/sse', validate({ query: sep24StreamQuerySchema }), (req: Request, res: Response) => {
   const { id } = req.query as Record<string, string>;
-
-  if (!id) {
-    return res.status(400).json({ error: 'id query parameter is required' });
-  }
 
   // Set SSE headers
   res.setHeader('Content-Type', 'text/event-stream');
@@ -304,6 +288,95 @@ router.get('/transaction/sse', (req: Request, res: Response) => {
 });
 
 
+/** Starts an interactive deposit or withdrawal. Duplicate submissions share one transaction. */
+const interactiveHandler =
+  (kind: Sep24Kind) => async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { asset_code, account, amount, lang = 'en', quote_id, redirect_url, on_change_callback, callback, memo, memo_type, nonce }: InteractiveRequest = req.body;
+
+      const allowedDomains = process.env.SEP24_ALLOWED_CALLBACK_DOMAINS
+        ? process.env.SEP24_ALLOWED_CALLBACK_DOMAINS.split(',').filter(Boolean)
+        : [];
+
+      if (redirect_url && allowedDomains.length > 0 && !Sep24Service.validateCallbackUrl(redirect_url, allowedDomains)) {
+        return res.status(400).json({ error: 'invalid redirect_url domain' });
+      }
+
+      if (on_change_callback && allowedDomains.length > 0 && !Sep24Service.validateCallbackUrl(on_change_callback, allowedDomains)) {
+        return res.status(400).json({ error: 'invalid on_change_callback domain' });
+      }
+
+      const memoError = validateMemoFields(memo, memo_type);
+      if (memoError) {
+        return res.status(400).json({ error: memoError });
+      }
+
+      if (nonce && !account) {
+        return res.status(400).json({ error: 'account is required when nonce is supplied' });
+      }
+
+      const assetCode = normalizeAssetCode(asset_code);
+      if (!isSupportedAsset(assetCode)) {
+        return res.status(400).json(unsupportedAssetResponse(asset_code));
+      }
+
+      if (quote_id) {
+        const quote = await prisma.quote.findUnique({ where: { id: quote_id } });
+        if (!quote) {
+          return res.status(400).json({ error: 'Quote not found' });
+        }
+        if (quote.status === QuoteStatus.EXPIRED || (quote.expiresAt && new Date() > quote.expiresAt)) {
+          return res.status(400).json({ error: 'Quote has expired' });
+        }
+      }
+
+      const requestId = getRequestId(req, res);
+      const partnerCallback = on_change_callback || callback;
+
+      let transactionId: string;
+      let created = true;
+      if (account) {
+        ({ id: transactionId, created } = await createSep24Transaction({
+          kind,
+          account,
+          assetCode,
+          amount,
+          quoteId: quote_id,
+          nonce,
+          requestDetails: [memo, memo_type, partnerCallback, redirect_url],
+          requestId,
+        }));
+      } else {
+        // Without an account there is no owner to record a transaction for.
+        transactionId = randomUUID();
+        logger.info('SEP-24 interactive flow started without an account', { transactionId, requestId, kind, assetCode });
+      }
+
+      // A duplicate must not overwrite what the first request stored, but it does
+      // fill the gap if that request failed before storing its callback.
+      if (partnerCallback && (created || !(await Sep24Service.getCallback(transactionId)))) {
+        await Sep24Service.storeCallback(transactionId, {
+          callbackUrl: partnerCallback,
+          kind,
+          assetCode,
+          amount,
+          account,
+        });
+      }
+
+      const createUrl = kind === 'deposit' ? createDepositInteractiveUrl : createWithdrawInteractiveUrl;
+      const response: InteractiveResponse = {
+        type: 'interactive_customer_info_needed',
+        url: createUrl({ baseUrl: getBaseInteractiveUrl(), transactionId, assetCode, account, amount, lang }),
+        id: transactionId,
+      };
+
+      return res.json(response);
+    } catch (error) {
+      return next(error);
+    }
+  };
+
 /**
  * @swagger
  * /sep24/transactions/deposit/interactive:
@@ -346,6 +419,12 @@ router.get('/transaction/sse', (req: Request, res: Response) => {
  *                 type: string
  *                 format: uri
  *                 description: HTTPS URL for status callbacks
+ *               nonce:
+ *                 type: string
+ *                 description: >
+ *                   Client-chosen id for this submission (requires account). Repeating it
+ *                   returns the same transaction. Without it, identical requests within
+ *                   60 seconds are treated as duplicates.
  *     responses:
  *       200:
  *         description: Interactive deposit URL generated
@@ -369,84 +448,15 @@ router.get('/transaction/sse', (req: Request, res: Response) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/SepError'
+ *       409:
+ *         description: >
+ *           NONCE_REUSED, TRANSACTION_NOT_ACTIVE or CONCURRENT_MODIFICATION
  */
-router.post('/transactions/deposit/interactive', async (req: Request, res: Response) => {
-  const { asset_code, account, amount, lang = 'en', quote_id, redirect_url, on_change_callback, callback, memo, memo_type }: InteractiveRequest = req.body;
-
-  const allowedDomains = process.env.SEP24_ALLOWED_CALLBACK_DOMAINS
-    ? process.env.SEP24_ALLOWED_CALLBACK_DOMAINS.split(',').filter(Boolean)
-    : [];
-
-  if (redirect_url && allowedDomains.length > 0 && !Sep24Service.validateCallbackUrl(redirect_url, allowedDomains)) {
-    return res.status(400).json({ error: 'invalid redirect_url domain' });
-  }
-
-  if (on_change_callback && allowedDomains.length > 0 && !Sep24Service.validateCallbackUrl(on_change_callback, allowedDomains)) {
-    return res.status(400).json({ error: 'invalid on_change_callback domain' });
-  }
-
-  const memoError = validateMemoFields(memo, memo_type);
-  if (memoError) {
-    return res.status(400).json({ error: memoError });
-  }
-
-  if (!asset_code) {
-    return res.status(400).json({
-      error: 'asset_code is required',
-    });
-  }
-
-  const normalizedAssetCode = normalizeAssetCode(asset_code);
-  if (!isSupportedAsset(normalizedAssetCode)) {
-    return res.status(400).json(unsupportedAssetResponse(asset_code));
-  }
-
-  if (hasInvalidAccount(account)) {
-    return res.status(400).json(invalidAccountResponse());
-  }
-
-  if (callback !== undefined && !isValidCallbackUrl(callback)) {
-    return res.status(400).json({ error: 'callback must be a valid HTTPS URL' });
-  }
-
-  if (quote_id) {
-    const quote = await prisma.quote.findUnique({ where: { id: quote_id } });
-    if (!quote) {
-      return res.status(400).json({ error: 'Quote not found' });
-    }
-    if (quote.status === QuoteStatus.EXPIRED || (quote.expiresAt && new Date() > quote.expiresAt)) {
-      return res.status(400).json({ error: 'Quote has expired' });
-    }
-  }
-
-  const transactionId = randomUUID();
-
-  const partnerCallback = on_change_callback || callback;
-  if (partnerCallback) {
-    await Sep24Service.storeCallback(transactionId, {
-      callbackUrl: partnerCallback,
-      kind: 'deposit',
-      assetCode: normalizedAssetCode,
-      amount,
-      account,
-    });
-  }
-
-  const response: InteractiveResponse = {
-    type: 'interactive_customer_info_needed',
-    url: createDepositInteractiveUrl({
-      baseUrl: getBaseInteractiveUrl(),
-      transactionId,
-      assetCode: normalizedAssetCode,
-      account,
-      amount,
-      lang,
-    }),
-    id: transactionId,
-  };
-
-  return res.json(response);
-});
+router.post(
+  '/transactions/deposit/interactive',
+  validate({ body: sep24InteractiveBodySchema }),
+  interactiveHandler('deposit'),
+);
 
 /**
  * @swagger
@@ -490,6 +500,12 @@ router.post('/transactions/deposit/interactive', async (req: Request, res: Respo
  *                 type: string
  *                 format: uri
  *                 description: HTTPS URL for status callbacks
+ *               nonce:
+ *                 type: string
+ *                 description: >
+ *                   Client-chosen id for this submission (requires account). Repeating it
+ *                   returns the same transaction. Without it, identical requests within
+ *                   60 seconds are treated as duplicates.
  *     responses:
  *       200:
  *         description: Interactive withdrawal URL generated
@@ -513,84 +529,15 @@ router.post('/transactions/deposit/interactive', async (req: Request, res: Respo
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/SepError'
+ *       409:
+ *         description: >
+ *           NONCE_REUSED, TRANSACTION_NOT_ACTIVE or CONCURRENT_MODIFICATION
  */
-router.post('/transactions/withdraw/interactive', async (req: Request, res: Response) => {
-  const { asset_code, account, amount, lang = 'en', quote_id, redirect_url, on_change_callback, callback, memo, memo_type }: InteractiveRequest = req.body;
-
-  const allowedDomains = process.env.SEP24_ALLOWED_CALLBACK_DOMAINS
-    ? process.env.SEP24_ALLOWED_CALLBACK_DOMAINS.split(',').filter(Boolean)
-    : [];
-
-  if (redirect_url && allowedDomains.length > 0 && !Sep24Service.validateCallbackUrl(redirect_url, allowedDomains)) {
-    return res.status(400).json({ error: 'invalid redirect_url domain' });
-  }
-
-  if (on_change_callback && allowedDomains.length > 0 && !Sep24Service.validateCallbackUrl(on_change_callback, allowedDomains)) {
-    return res.status(400).json({ error: 'invalid on_change_callback domain' });
-  }
-
-  const memoError = validateMemoFields(memo, memo_type);
-  if (memoError) {
-    return res.status(400).json({ error: memoError });
-  }
-
-  if (!asset_code) {
-    return res.status(400).json({
-      error: 'asset_code is required',
-    });
-  }
-
-  const normalizedAssetCode = normalizeAssetCode(asset_code);
-  if (!isSupportedAsset(normalizedAssetCode)) {
-    return res.status(400).json(unsupportedAssetResponse(asset_code));
-  }
-
-  if (hasInvalidAccount(account)) {
-    return res.status(400).json(invalidAccountResponse());
-  }
-
-  if (callback !== undefined && !isValidCallbackUrl(callback)) {
-    return res.status(400).json({ error: 'callback must be a valid HTTPS URL' });
-  }
-
-  if (quote_id) {
-    const quote = await prisma.quote.findUnique({ where: { id: quote_id } });
-    if (!quote) {
-      return res.status(400).json({ error: 'Quote not found' });
-    }
-    if (quote.status === QuoteStatus.EXPIRED || (quote.expiresAt && new Date() > quote.expiresAt)) {
-      return res.status(400).json({ error: 'Quote has expired' });
-    }
-  }
-
-  const transactionId = randomUUID();
-
-  const partnerCallback = on_change_callback || callback;
-  if (partnerCallback) {
-    await Sep24Service.storeCallback(transactionId, {
-      callbackUrl: partnerCallback,
-      kind: 'withdrawal',
-      assetCode: normalizedAssetCode,
-      amount,
-      account,
-    });
-  }
-
-  const response: InteractiveResponse = {
-    type: 'interactive_customer_info_needed',
-    url: createWithdrawInteractiveUrl({
-      baseUrl: getBaseInteractiveUrl(),
-      transactionId,
-      assetCode: normalizedAssetCode,
-      account,
-      amount,
-      lang,
-    }),
-    id: transactionId,
-  };
-
-  return res.json(response);
-});
+router.post(
+  '/transactions/withdraw/interactive',
+  validate({ body: sep24InteractiveBodySchema }),
+  interactiveHandler('withdrawal'),
+);
 
 /**
  * @swagger
@@ -631,7 +578,7 @@ router.post('/transactions/withdraw/interactive', async (req: Request, res: Resp
  *             schema:
  *               $ref: '#/components/schemas/SepError'
  */
-router.get('/transaction', async (req: Request, res: Response) => {
+router.get('/transaction', validate({ query: transactionLookupQuerySchema }), async (req: Request, res: Response) => {
   const { id, stellar_transaction_id, external_transaction_id } = req.query as Record<string, string>;
 
   if (!id && !stellar_transaction_id && !external_transaction_id) {
@@ -721,101 +668,109 @@ router.get('/transaction', async (req: Request, res: Response) => {
  *         description: Invalid request
  *       404:
  *         description: Transaction / callback not found
+ *       409:
+ *         description: >
+ *           INVALID_STATUS_TRANSITION, STATUS_CONFLICT (previous_status is not the
+ *           current status) or CONCURRENT_MODIFICATION
  */
-router.patch('/transactions/:id/status', async (req: Request, res: Response) => {
-  const { id } = req.params;
-  const { status, previous_status, callback: callbackOverride, claimable_balance_id } = req.body as {
-    status?: string;
-    previous_status?: string;
-    callback?: string;
-    claimable_balance_id?: string;
-  };
-
-  if (!status || typeof status !== 'string') {
-    return res.status(400).json({ error: 'status is required' });
-  }
-
-  const stored = await Sep24Service.getCallback(id);
-  const callbackUrl = (typeof callbackOverride === 'string' && isValidCallbackUrl(callbackOverride)
-    ? callbackOverride
-    : stored?.callbackUrl) ?? null;
-
-  if (!callbackUrl) {
-    return res.status(404).json({
-      error: 'No partner callback configured for this transaction',
-    });
-  }
-
-  if (claimable_balance_id && stored) {
-    stored.claimableBalanceId = claimable_balance_id;
-    await Sep24Service.storeCallback(id, stored);
-  }
-
-  const effectiveClaimableBalanceId = claimable_balance_id || stored?.claimableBalanceId;
-  const previousStatus = previous_status ?? 'pending_user';
-  const kind = stored?.kind ?? 'deposit';
-
-  let updatedTransaction = null;
+router.patch('/transactions/:id/status', validate({ params: z.object({ id: resourceId() }), body: sep24StatusBodySchema }), async (req: Request, res: Response, next: NextFunction) => {
   try {
-    updatedTransaction = await prisma.transaction.update({
-      where: { id },
-      data: {
-        status: status.toUpperCase(),
-        ...(effectiveClaimableBalanceId ? { claimableBalanceId: effectiveClaimableBalanceId } : {}),
-      },
+    const { id } = req.params;
+    const { status, previous_status, callback: callbackOverride, claimable_balance_id } = req.body as {
+      status: string;
+      previous_status?: string;
+      callback?: string;
+      claimable_balance_id?: string;
+    };
+
+    const stored = await Sep24Service.getCallback(id);
+    const callbackUrl = callbackOverride ?? stored?.callbackUrl ?? null;
+    const effectiveClaimableBalanceId = claimable_balance_id || stored?.claimableBalanceId;
+
+    // Rejected transitions throw here, before anyone is notified.
+    const transition = await transitionSep24Transaction(id, status, {
+      expectedStatus: previous_status,
+      claimableBalanceId: effectiveClaimableBalanceId,
+      requestId: getRequestId(req, res),
     });
-    if (updatedTransaction?.userId) {
-      emitTransactionStatusUpdate(updatedTransaction.userId, {
-        id: updatedTransaction.id,
-        status: updatedTransaction.status,
-        updated_at: updatedTransaction.updatedAt,
-        stellar_transaction_id: updatedTransaction.stellarTxId,
-      });
+
+    if (!transition) {
+      // Flows started without an account have no row; the partner is still notified.
+      if (!callbackUrl) {
+        return res.status(404).json({
+          error: 'No partner callback configured for this transaction',
+        });
+      }
+      if (previous_status && previous_status.toLowerCase() !== status.toLowerCase()) {
+        assertSep24Transition(previous_status, status);
+      }
     }
-  } catch {
-    // Transaction may not exist yet (interactive-only flow); still notify partner.
+
+    if (claimable_balance_id && stored) {
+      stored.claimableBalanceId = claimable_balance_id;
+      await Sep24Service.storeCallback(id, stored);
+    }
+
+    const updatedTransaction = transition?.transaction;
+    const previousStatus = transition?.previousStatus ?? previous_status ?? 'pending_user';
+    const kind = stored?.kind ?? (updatedTransaction?.type === 'WITHDRAW' ? 'withdrawal' : 'deposit');
+
+    if (!transition || transition.changed) {
+      if (updatedTransaction) {
+        emitTransactionStatusUpdate(updatedTransaction.userId, {
+          id: updatedTransaction.id,
+          status: updatedTransaction.status,
+          updated_at: updatedTransaction.updatedAt,
+          stellar_transaction_id: updatedTransaction.stellarTxId,
+        });
+      }
+
+      // Fan out to any wallets listening on GET /transaction/sse.
+      try {
+        await redis.publish(
+          sep24StatusChannel(id),
+          JSON.stringify({
+            id,
+            status,
+            previous_status: previousStatus,
+            claimable_balance_id: effectiveClaimableBalanceId,
+            updated_at: new Date().toISOString(),
+          }),
+        );
+      } catch {
+        // SSE fan-out is best-effort; polling via GET /transaction still works.
+      }
+    }
+
+    const isClaimableEvent = status.toLowerCase() === 'pending_external' || !!effectiveClaimableBalanceId;
+
+    const webhookDelivery = callbackUrl
+      ? await Sep24Service.notifyStatusChange({
+          transactionId: id,
+          kind,
+          previousStatus,
+          // Lower case, so a repeated status is recognised as a no-op.
+          nextStatus: status.toLowerCase(),
+          callbackUrl,
+          claimableBalanceId: effectiveClaimableBalanceId,
+          event: isClaimableEvent ? 'sep24.transaction.claimable' : 'sep24.transaction.status_changed',
+          amount: stored?.amount ?? updatedTransaction?.amount,
+          assetCode: stored?.assetCode ?? updatedTransaction?.assetCode,
+          stellarTransactionId: updatedTransaction?.stellarTxId ?? undefined,
+          externalTransactionId: updatedTransaction?.externalId ?? undefined,
+        })
+      : null;
+
+    return res.json({
+      id,
+      status,
+      previous_status: previousStatus,
+      claimable_balance_id: effectiveClaimableBalanceId,
+      webhook: webhookDelivery,
+    });
+  } catch (error) {
+    return next(error);
   }
-
-
-  // Fan out to any wallets listening on GET /transaction/sse.
-  try {
-    await redis.publish(
-      sep24StatusChannel(id),
-      JSON.stringify({
-        id,
-        status,
-        previous_status: previousStatus,
-        claimable_balance_id: effectiveClaimableBalanceId,
-        updated_at: new Date().toISOString(),
-      }),
-    );
-  } catch {
-    // SSE fan-out is best-effort; polling via GET /transaction still works.
-  }
-
-  const isClaimableEvent = status.toLowerCase() === 'pending_external' || !!effectiveClaimableBalanceId;
-
-  const webhookDelivery = await Sep24Service.notifyStatusChange({
-    transactionId: id,
-    kind,
-    previousStatus,
-    nextStatus: status,
-    callbackUrl,
-    claimableBalanceId: effectiveClaimableBalanceId,
-    event: isClaimableEvent ? 'sep24.transaction.claimable' : 'sep24.transaction.status_changed',
-    amount: stored?.amount ?? updatedTransaction?.amount,
-    assetCode: stored?.assetCode ?? updatedTransaction?.assetCode,
-    stellarTransactionId: updatedTransaction?.stellarTxId ?? undefined,
-    externalTransactionId: updatedTransaction?.externalId ?? undefined,
-  });
-
-  return res.json({
-    id,
-    status,
-    previous_status: previousStatus,
-    claimable_balance_id: effectiveClaimableBalanceId,
-    webhook: webhookDelivery,
-  });
 });
 
 export default router;

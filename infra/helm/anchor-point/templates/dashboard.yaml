@@ -78,16 +78,9 @@ spec:
             capabilities:
               drop:
                 - ALL
-              # dashboard/nginx.conf hardcodes `listen 80`, and a non-root
-              # process cannot bind a privileged port without this capability.
-              # Dropping NET_BIND_SERVICE and moving the listener to 8080
-              # would be stricter, but that means changing the image's config,
-              # which is out of scope for this chart.
-              add:
-                - NET_BIND_SERVICE
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
               protocol: TCP
           env:
             - name: NODE_ENV
